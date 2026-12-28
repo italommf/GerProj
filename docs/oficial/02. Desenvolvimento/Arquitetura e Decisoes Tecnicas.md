@@ -232,6 +232,12 @@ O atalho "Criar card" (Painel e tela da sprint) baixava **todas** as sprints e *
 
 Coberto por `apps/projects/tests_criar_card_rapido.py` (quatro testes, quebrados de propósito para confirmar que caem).
 
+### Demandas de processos: o mesmo caminho do Suporte
+
+`formularios/portal_demandas.py` chama `/api/demandas-processos/tecnologia/demandas/` no Portal com o JWT do usuário de serviço, o mesmo cache de token e o mesmo disjuntor do Suporte. Não há tabela local nem chave nova. **Não passa pelo proxy genérico** (`/api/portal-formularios/`), que atende qualquer autenticado: as rotas próprias exigem `accounts.manage_projects`.
+
+O aceite não tem rota própria: o `POST` de card aceita `demanda_processos`, cria o card numa transação e grava o aceite no Portal; se o Portal recusar ou não responder, a transação é desfeita. O aviso de demanda nova vem de uma tarefa do Celery Beat (a cada 1 minuto), que avisa uma vez por código.
+
 ## 6. Autenticação e autorização
 
 - **Token com expiração** no REST.
