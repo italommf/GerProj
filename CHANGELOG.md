@@ -100,6 +100,14 @@ antes de reverter, e reverta a migração antes do código.
 
 ---
 
+## 5.5.1
+
+Data: 29/12/2026 · migração de banco: **não**
+
+**O que mudou para quem usa**
+
+- Nada muda na tela. Ajuste interno no registro de mudanças do card, que passa a tratar o vínculo com a demanda de processos como campo não editável, e limpeza de um import sem uso em Aprovações.
+
 ## 5.5.0
 
 Data: 29/12/2026 · migração de banco: **sim** (`projects.0086`)

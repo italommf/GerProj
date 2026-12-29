@@ -20,7 +20,7 @@ import { Input } from '@/components/ui/input';
 import type { AbaDeAprovacao } from '@/services/aprovacoesService';
 import { cardDateChangeRequestService } from '@/services/cardDateChangeRequestService';
 import { cardReopenRequestService } from '@/services/cardReopenRequestService';
-import { cardService, type Card } from '@/services/cardService';
+import { cardService } from '@/services/cardService';
 import { demandaProcessosService } from '@/services/demandaProcessosService';
 import { projectService, type Project } from '@/services/projectService';
 import { sprintService, type Sprint } from '@/services/sprintService';
