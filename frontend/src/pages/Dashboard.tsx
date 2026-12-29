@@ -1,24 +1,28 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
+import { useSprintKanbanWebSocket } from '@/hooks/useSprintKanbanWebSocket';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
-import { sprintService } from '@/services/sprintService';
-import { projectService } from '@/services/projectService';
-import { cardService, type Card as CardType } from '@/services/cardService';
-import { userService, type User } from '@/services/userService';
-import type { Project } from '@/services/projectService';
+import type { Card as CardType } from '@/services/cardService';
+import { dashboardService } from '@/services/dashboardService';
+import type { User } from '@/services/userService';
 import { formatDate } from '@/lib/dateUtils';
+import { QuickCreateCardModal } from '@/components/QuickCreateCardModal';
+import { ROUTES } from '@/routes';
 import {
   Zap,
   FolderKanban,
   CheckCircle2,
   Clock,
-  TrendingUp,
-  Users,
   Code,
   UserX,
+  Plus,
+  ListChecks,
 } from 'lucide-react';
+import { NumeroCrescente } from '@/components/NumeroCrescente';
+import { TelaComCarregamento } from '@/components/TelaComCarregamento';
 
 type Stats = {
   totalSprints: number;
@@ -47,10 +51,64 @@ export default function Dashboard() {
     cardsADesenvolverSprintsAtivas: 0,
     cardsEmDesenvolvimentoSprintsAtivas: 0,
   });
-  const [recentProjects, setRecentProjects] = useState<Project[]>([]);
   const [cardsInDevelopment, setCardsInDevelopment] = useState<(CardType & { projeto_nome?: string })[]>([]);
   const [developersWithoutCards, setDevelopersWithoutCards] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
+  /** ID da sprint em andamento — usado no atalho "Meus Cards". */
+  const [activeSprintId, setActiveSprintId] = useState<string | null>(null);
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const navigate = useNavigate();
+
+  /** Base do card "Usuários sem card": SÓ quem participa do trabalho (tem a
+   * permissão `view_content`). Quem não participa não enxerga sprint, projeto
+   * nem card — cobrar card dessa pessoa não faz sentido. */
+  const developersRef = useRef<User[]>([]);
+  const refreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+
+
+  const refreshDevelopersWithoutCards = useCallback(async () => {
+    // Rebusca a lista de PESSOAS junto com os cards — não só os cards. Quem foi
+    // desativado (ou perdeu `view_content`) some de
+    // `/users/?participa_do_trabalho=true`, mas continuaria em `developersRef`,
+    // que só é preenchido no load inicial. Sem isto, desativar alguém — que
+    // agora também solta os cards abertos da pessoa — faria todo Dashboard
+    // aberto recalcular, não achar mais card dela e PROMOVÊ-LA para "Usuários
+    // sem card": o oposto exato do esperado, na tela em que o gestor está
+    // olhando logo após desativar a conta. Custo: uma requisição por janela de
+    // debounce, ao lado das N de cards que já acontecem aqui.
+    // O refresh do tempo real também era N+1: buscava participantes e depois
+    // os cards de cada projeto. O resumo já traz a resposta pronta, então aqui
+    // é a MESMA requisição da carga inicial — barata o bastante para caber num
+    // debounce de 250 ms.
+    try {
+      const resumo = await dashboardService.obterResumo();
+      developersRef.current = resumo.usuarios_sem_card;
+      setDevelopersWithoutCards(resumo.usuarios_sem_card);
+      setCardsInDevelopment(resumo.cards.lista_em_desenvolvimento);
+    } catch (error) {
+      console.error('Erro ao atualizar usuários sem card:', error);
+    }
+  }, []);
+
+  const scheduleRefreshUsersWithoutCards = useCallback(() => {
+    if (refreshDebounceRef.current) clearTimeout(refreshDebounceRef.current);
+    refreshDebounceRef.current = setTimeout(() => {
+      void refreshDevelopersWithoutCards();
+    }, 250);
+  }, [refreshDevelopersWithoutCards]);
+
+  useSprintKanbanWebSocket({
+    sprintId: activeSprintId,
+    enabled: Boolean(activeSprintId),
+    onKanbanChanged: scheduleRefreshUsersWithoutCards,
+  });
+
+  useEffect(() => {
+    return () => {
+      if (refreshDebounceRef.current) clearTimeout(refreshDebounceRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     loadData();
@@ -58,152 +116,40 @@ export default function Dashboard() {
 
   const loadData = async () => {
     try {
-      const [sprints, projects, allUsers] = await Promise.all([
-        sprintService.getAll().catch(() => []),
-        projectService.getAll().catch(() => []),
-        userService.getAll().catch(() => []),
-      ]);
-      
-      // Filtrar apenas usuários que não são admin nem supervisor
-      const developers = allUsers.filter(user => 
-        user.role !== 'admin' && user.role !== 'supervisor'
+      // UMA REQUISIÇÃO, e não quarenta.
+      //
+      // Antes esta função paginava TODOS os projetos em sequência e depois
+      // disparava uma busca de cards POR PROJETO, baixando centenas de cards
+      // completos para no fim calcular contagens e um conjunto de ids. Medido
+      // no navegador: LCP de 6,53 s.
+      //
+      // Agora o servidor responde o que a tela pergunta. As regras de negócio
+      // (o que conta como projeto ativo, quem é o fluxo de monitoramento, qual
+      // é a sprint principal) foram para lá EXATAMENTE como estavam aqui —
+      // conferidas contra o cálculo antigo, métrica por métrica, nos dados de
+      // produção.
+      const resumo = await dashboardService.obterResumo();
+
+      developersRef.current = resumo.usuarios_sem_card;
+      setActiveSprintId(
+        resumo.sprints.principal_id !== null ? String(resumo.sprints.principal_id) : null,
       );
-
-      const activeProjects = projects.filter(
-        (p) => p.status === 'em_desenvolvimento' || p.status === 'em_avaliacao'
-      ).length;
-
-      const completedProjects = projects.filter(
-        (p) => p.status === 'finalizado' || p.status === 'homologado'
-      ).length;
-
-      // Sprints em andamento: não finalizadas, já iniciadas e antes do instante de fechamento
-      const now = new Date();
-      const sprintsEmAndamento = sprints.filter((sprint) => {
-        if (sprint.finalizada) return false;
-        const start = new Date(sprint.data_inicio);
-        start.setHours(0, 0, 0, 0);
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-        const fechamento = new Date(sprint.fechamento_em);
-        return today >= start && now <= fechamento;
-      });
-
-      // Filtrar projetos das sprints em andamento
-      const projetosSprintsAtivas = projects.filter((project) => {
-        return sprintsEmAndamento.some((sprint) => {
-          const projectSprintId = String(project.sprint || '');
-          const sprintId = String(sprint.id || '');
-          return projectSprintId === sprintId;
-        });
-      });
-
-      // Carregar apenas cards de projetos em sprints ativas (evita baixar cards do sistema inteiro)
-      const cardsSprintsAtivas = (
-        await Promise.all(
-          projetosSprintsAtivas.map((project) =>
-            cardService.getByProject(project.id).catch(() => [])
-          )
-        )
-      ).flat();
-
-      // Contar cards concluídos das sprints ativas
-      const cardsConcluidosSprintsAtivas = projetosSprintsAtivas.reduce(
-        (acc, project) => acc + (project.cards_entregues_count ?? 0),
-        0
-      );
-
-      // Contar total de cards concluídos no geral
-      const totalCardsConcluidos = projects.reduce(
-        (acc, project) => acc + (project.cards_entregues_count ?? 0),
-        0
-      );
-
-      // Contar cards "A desenvolver" das sprints ativas
-      const cardsADesenvolverSprintsAtivas = cardsSprintsAtivas.filter(
-        (card) => card.status === 'a_desenvolver'
-      ).length;
-
-      // Contar cards "Em desenvolvimento" das sprints ativas
-      const cardsEmDesenvolvimentoSprintsAtivas = cardsSprintsAtivas.filter(
-        (card) => card.status === 'em_desenvolvimento'
-      ).length;
 
       setStats({
-        totalSprints: sprints.length, // Total de sprints
-        sprintsEmAndamento: sprintsEmAndamento.length, // Sprints em andamento
-        totalProjects: projects.length,
-        projetosSprintsAtivas: projetosSprintsAtivas.length, // Projetos das sprints ativas
-        activeProjects,
-        completedProjects,
-        cardsConcluidosSprintsAtivas, // Cards concluídos das sprints ativas
-        totalCardsConcluidos, // Total de cards concluídos
-        cardsADesenvolverSprintsAtivas, // Cards "A desenvolver" das sprints ativas
-        cardsEmDesenvolvimentoSprintsAtivas, // Cards "Em desenvolvimento" das sprints ativas
+        totalSprints: resumo.sprints.total,
+        sprintsEmAndamento: resumo.sprints.em_andamento,
+        totalProjects: resumo.projetos.total,
+        projetosSprintsAtivas: resumo.projetos.em_sprints_ativas,
+        activeProjects: resumo.projetos.ativos,
+        completedProjects: resumo.projetos.concluidos,
+        cardsConcluidosSprintsAtivas: resumo.cards.entregues_sprints_ativas,
+        totalCardsConcluidos: resumo.cards.entregues_total,
+        cardsADesenvolverSprintsAtivas: resumo.cards.a_desenvolver,
+        cardsEmDesenvolvimentoSprintsAtivas: resumo.cards.em_desenvolvimento,
       });
 
-      setRecentProjects(projects.slice(0, 5));
-
-      // Filtrar cards em desenvolvimento apenas das sprints em andamento
-      const allCardsInDevelopment = cardsSprintsAtivas.filter((card) => {
-        // Verificar se o status é 'em_desenvolvimento' (comparação case-insensitive)
-        const statusNormalized = (card.status || '').toLowerCase();
-        if (statusNormalized !== 'em_desenvolvimento') return false;
-        return true;
-      });
-
-      const cardsEmDesenvolvimento = allCardsInDevelopment.map((card) => {
-        // Tentar encontrar o projeto, mas não bloquear se não encontrar
-        const projeto = projects.find((p) => {
-          const projectId = String(p.id || '');
-          const cardProjectId = String(card.projeto || '');
-          return projectId === cardProjectId;
-        });
-        
-        return {
-          ...card,
-          projeto_nome: projeto?.nome || card.projeto || 'Projeto não encontrado',
-        };
-      });
-
-      setCardsInDevelopment(cardsEmDesenvolvimento);
-
-      // Filtrar usuários sem projetos OU cards atribuídos nas sprints em andamento
-      // Um usuário tem projeto em andamento se:
-      // 1. É desenvolvedor atribuído a um projeto de sprint em andamento (project.desenvolvedor)
-      // 2. É gerente atribuído a um projeto de sprint em andamento (project.gerente_atribuido)
-      // 3. Tem cards atribuídos em projetos de sprints em andamento (card.responsavel)
-      const usersWithProjects = new Set<string>();
-      const activeProjectIds = new Set(
-        projetosSprintsAtivas.map((project) => String(project.id || ''))
-      );
-
-      // Adicionar desenvolvedores/gerentes atribuídos a projetos das sprints em andamento
-      projetosSprintsAtivas.forEach((project) => {
-        if (project.desenvolvedor) {
-          usersWithProjects.add(String(project.desenvolvedor));
-        }
-        if (project.gerente_atribuido) {
-          usersWithProjects.add(String(project.gerente_atribuido));
-        }
-      });
-
-      // Adicionar usuários que têm cards atribuídos em projetos das sprints em andamento
-      cardsSprintsAtivas.forEach((card) => {
-        if (!card.responsavel || !card.projeto) return;
-        const cardProjectId = String(card.projeto);
-        if (!activeProjectIds.has(cardProjectId)) return;
-        usersWithProjects.add(String(card.responsavel));
-      });
-
-      // Filtrar usuários sem projetos em andamento (exceto admin e supervisor)
-      const usersWithout = developers.filter(dev => 
-        dev.role !== 'admin' && 
-        dev.role !== 'supervisor' &&
-        !usersWithProjects.has(dev.id)
-      );
-      
-      setDevelopersWithoutCards(usersWithout);
+      setCardsInDevelopment(resumo.cards.lista_em_desenvolvimento);
+      setDevelopersWithoutCards(resumo.usuarios_sem_card);
     } catch (error) {
       console.error('Erro ao carregar dados:', error);
     } finally {
@@ -216,6 +162,20 @@ export default function Dashboard() {
     if (hour < 12) return 'Bom dia';
     if (hour < 18) return 'Boa tarde';
     return 'Boa noite';
+  };
+
+  /** Pega os 2 primeiros nomes (do first_name) capitalizados.
+   *  Fallback para username se first_name vazio. */
+  const getDisplayName = (): string => {
+    const raw = (user?.first_name ?? '').trim();
+    if (!raw) return user?.username ?? '';
+    const cap = (w: string) =>
+      w ? w.charAt(0).toUpperCase() + w.slice(1).toLowerCase() : '';
+    return raw
+      .split(/\s+/)
+      .slice(0, 2)
+      .map(cap)
+      .join(' ');
   };
 
   const statCards = [
@@ -257,19 +217,6 @@ export default function Dashboard() {
     },
   ];
 
-  const getStatusBadge = (status: string) => {
-    const statusMap: Record<string, { label: string; variant: 'default' | 'secondary' | 'success' | 'warning' | 'destructive' }> = {
-      backlog: { label: 'Backlog', variant: 'secondary' },
-      em_avaliacao: { label: 'Em Avaliação', variant: 'warning' },
-      em_desenvolvimento: { label: 'Em Desenvolvimento', variant: 'default' },
-      entregue: { label: 'Entregue', variant: 'success' },
-      homologado: { label: 'Homologado', variant: 'success' },
-      finalizado: { label: 'Finalizado', variant: 'success' },
-    };
-    const config = statusMap[status] || { label: status, variant: 'secondary' as const };
-    return <Badge variant={config.variant}>{config.label}</Badge>;
-  };
-
   const calculateDaysRemaining = (dataFim: string | null | undefined): number | null => {
     if (!dataFim) return null;
     const hoje = new Date();
@@ -305,28 +252,79 @@ export default function Dashboard() {
     return name || user.username || '';
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-[256px]">
-        <div className="animate-spin rounded-full h-[32px] w-[32px] border-b-2 border-[var(--color-primary)]"></div>
-      </div>
-    );
-  }
-
+  // O RETORNO ANTECIPADO DO CARREGAMENTO SAIU DAQUI, como na página do projeto.
+  //
+  // A tela renderiza inteira desde o primeiro quadro — saudação, atalhos, os
+  // cartões de número, as listas — desfocada, e fica nítida quando o resumo
+  // chega. Trocar a página por um spinner e depois pelo conteúdo faz o layout
+  // aparecer do nada: o olho não tem para onde ir e a espera parece maior do
+  // que foi.
+  //
+  // Os números nascem em zero e as listas vazias, então a estrutura desenhada
+  // durante o carregamento é a real — não é um esqueleto falso que depois é
+  // substituído por outra coisa.
   return (
-    <div className="space-y-[16px]">
-      {/* Greeting */}
-      <div>
-        <h2 className="text-2xl font-semibold text-[var(--color-foreground)]">
-          {getGreeting()}, {user?.username}!
-        </h2>
-        <p className="mt-[8px] text-[var(--color-muted-foreground)]">
-          Aqui está um resumo do seu ambiente de trabalho.
-        </p>
+    <TelaComCarregamento
+      carregando={loading}
+      mensagem="Carregando Dashboard…"
+      /* ALTURA DE UMA TELA, para o painel não rolar como página. O desconto
+         (cabeçalho 64 + respiro vertical do `<main>`, 32+32) é o mesmo que
+         GeekDay, Support, ProjectDetails e SprintDetails já usam.
+
+         A PARTIR DE `md`, e não sempre: abaixo disso a saudação, os quatro
+         números e os dois painéis empilham, e prender a altura ali daria
+         caixinhas de rolagem em vez de uma tela. No celular a página rola, que
+         é o certo. */
+      className="space-y-[16px] md:flex md:h-[calc(100vh-64px-64px)] md:min-h-0 md:flex-col"
+    >
+      {/* Greeting + caixa de Atalhos Rápidos (direita, slim e alinhada
+          verticalmente ao bloco de saudação). */}
+      <div className="flex shrink-0 items-center justify-between gap-[16px] flex-wrap">
+        <div className="min-w-0 flex-1">
+          <h2 className="text-2xl font-semibold text-[var(--color-foreground)]">
+            {getGreeting()}, {getDisplayName()}!
+          </h2>
+          <p className="mt-[8px] text-[var(--color-muted-foreground)]">
+            Aqui está um resumo do seu ambiente de trabalho.
+          </p>
+        </div>
+
+        <div className="shrink-0 rounded-lg border border-[var(--color-border)] bg-[var(--color-card)]/40 px-3 py-2.5">
+          <div className="text-[10px] uppercase tracking-wider font-medium text-[var(--color-muted-foreground)] mb-2">
+            Atalhos Rápidos
+          </div>
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              variant="default"
+              onClick={() => setQuickCreateOpen(true)}
+              className="gap-2"
+            >
+              <Plus className="h-4 w-4" />
+              Criar Card
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                if (!activeSprintId || !user?.id) return;
+                navigate(`${ROUTES.sprintPorId(activeSprintId)}?dev=${user.id}`);
+              }}
+              disabled={!activeSprintId}
+              title={!activeSprintId ? 'Nenhuma sprint em andamento' : undefined}
+              className="gap-2"
+            >
+              <ListChecks className="h-4 w-4" />
+              Meus Cards
+            </Button>
+          </div>
+        </div>
       </div>
+
+      <QuickCreateCardModal isOpen={quickCreateOpen} onClose={() => setQuickCreateOpen(false)} />
 
       {/* Stats Grid - gap de 16px */}
-      <div className="grid gap-[16px] md:grid-cols-2 lg:grid-cols-4">
+      <div className="grid shrink-0 gap-[16px] md:grid-cols-2 lg:grid-cols-4">
         {statCards.map((stat) => {
           const Icon = stat.icon;
           return (
@@ -342,7 +340,7 @@ export default function Dashboard() {
               <CardContent className="p-[16px] pt-0">
                 <div className="flex items-baseline gap-[8px]">
                   <div className="text-3xl font-bold text-[var(--color-foreground)]">
-                    {stat.value}
+                    <NumeroCrescente valor={stat.value} />
                   </div>
                   {stat.subtitle && (
                     <span className="text-xs text-[var(--color-muted-foreground)]">
@@ -352,9 +350,8 @@ export default function Dashboard() {
                 </div>
                 {stat.subtitle && (
                   <div className="mt-[4px] text-xs text-[var(--color-muted-foreground)] text-right">
-                    {stat.title === 'Cards em Andamento' 
-                      ? `${stat.totalValue || stat.value} a desenvolver`
-                      : `${stat.totalValue || stat.value} total`}
+                    <NumeroCrescente valor={stat.totalValue || stat.value} />
+                    {stat.title === 'Cards em Andamento' ? ' a desenvolver' : ' total'}
                   </div>
                 )}
               </CardContent>
@@ -364,10 +361,13 @@ export default function Dashboard() {
       </div>
 
       {/* Cards em Desenvolvimento e Desenvolvedores sem Projeto */}
-      <div className="grid gap-[16px] md:grid-cols-2">
+      <div className="grid gap-[16px] md:min-h-0 md:flex-1 md:grid-cols-2">
         {/* Cards em Desenvolvimento */}
-        <Card>
-          <CardHeader className="p-[24px]">
+        <Card className="flex min-h-0 flex-col">
+          {/* Cabeçalho a 16px, e não 24: é o mesmo respiro dos cartões de
+              número logo acima, então a página ganha altura sem perder o ritmo
+              que já tinha. */}
+          <CardHeader className="shrink-0 p-[16px]">
             <CardTitle className="flex items-center gap-[8px]">
               <Code className="h-[20px] w-[20px]" />
               Cards em Desenvolvimento
@@ -376,21 +376,30 @@ export default function Dashboard() {
               Cards que estão sendo desenvolvidos atualmente
             </CardDescription>
           </CardHeader>
-          <CardContent className="p-[24px] pt-0">
+          <CardContent className="flex min-h-0 flex-1 flex-col p-[16px] pt-0">
             {cardsInDevelopment.length === 0 ? (
               <p className="text-center py-[32px] text-[var(--color-muted-foreground)]">
                 Nenhum card em desenvolvimento no momento.
               </p>
             ) : (
-              <div className="space-y-[16px] max-h-[400px] overflow-y-auto pr-2">
-                {cardsInDevelopment.map((card) => {
+              /* SEM `max-h-[400px]`: a altura fixa era o que estourava a soma
+                 (saudação + números + cabeçalho + 400 não cabe em tela nenhuma).
+                 E SEM `space-y`: o que separa as linhas agora é o filete de
+                 `.lista-separada`, não um vão. */
+              <div className="lista-separada flex-1 md:min-h-0 md:overflow-y-auto pr-2">
+                {cardsInDevelopment.map((card, i) => {
                   const diasRestantes = calculateDaysRemaining(card.data_fim);
                   const isOverdue = diasRestantes !== null && diasRestantes < 0;
                   
                   return (
                     <div
                       key={card.id}
-                      className="flex items-center justify-between p-[16px] rounded-[8px] border border-[var(--color-border)] hover:bg-[var(--color-accent)] transition-colors"
+                      /* LINHA, e não cartão: sem borda nem cantos próprios. O painel já é a
+   moldura — repetir uma em cada item empilha molduras e come altura. O
+   respiro horizontal encolhe (o cartão de fora já afasta da borda) e o
+   vertical fica em 12px, que é o que dá o ritmo de lista. */
+                      className="card-entra flex items-center justify-between rounded-[6px] px-[8px] py-[12px] transition-colors hover:bg-[var(--color-accent)]"
+                      style={{ animationDelay: `${60 + Math.min(i, 6) * 45}ms` }}
                     >
                       <div className="flex items-center gap-[16px]">
                         {/* Avatar do desenvolvedor */}
@@ -449,31 +458,43 @@ export default function Dashboard() {
           </CardContent>
         </Card>
 
-        {/* Usuários sem Projeto */}
-        <Card>
-          <CardHeader className="p-[24px]">
+        {/* Usuários sem card */}
+        <Card className="flex min-h-0 flex-col">
+          {/* Cabeçalho a 16px, e não 24: é o mesmo respiro dos cartões de
+              número logo acima, então a página ganha altura sem perder o ritmo
+              que já tinha. */}
+          <CardHeader className="shrink-0 p-[16px]">
             <CardTitle className="flex items-center gap-[8px]">
               <UserX className="h-[20px] w-[20px]" />
-              Usuários sem Projeto
+              Usuários sem card
             </CardTitle>
             <CardDescription>
-              Usuários sem projetos ou cards atribuídos
+              Sem card em desenvolvimento na sprint em andamento
             </CardDescription>
           </CardHeader>
-          <CardContent className="p-[24px] pt-0">
+          <CardContent className="flex min-h-0 flex-1 flex-col p-[16px] pt-0">
             {developersWithoutCards.length === 0 ? (
               <p className="text-center py-[32px] text-[var(--color-muted-foreground)]">
-                Todos os usuários têm projetos ou cards atribuídos.
+                Todos os usuários têm card em desenvolvimento.
               </p>
             ) : (
-              <div className="space-y-[16px] max-h-[400px] overflow-y-auto pr-2">
-                {developersWithoutCards.map((developer) => {
+              /* SEM `max-h-[400px]`: a altura fixa era o que estourava a soma
+                 (saudação + números + cabeçalho + 400 não cabe em tela nenhuma).
+                 E SEM `space-y`: o que separa as linhas agora é o filete de
+                 `.lista-separada`, não um vão. */
+              <div className="lista-separada flex-1 md:min-h-0 md:overflow-y-auto pr-2">
+                {developersWithoutCards.map((developer, i) => {
                   const displayName = getShortDisplayName(developer);
 
                   return (
                     <div
                       key={developer.id}
-                      className="flex items-center justify-between p-[16px] rounded-[8px] border border-[var(--color-border)] hover:bg-[var(--color-accent)] transition-colors"
+                      /* LINHA, e não cartão: sem borda nem cantos próprios. O painel já é a
+   moldura — repetir uma em cada item empilha molduras e come altura. O
+   respiro horizontal encolhe (o cartão de fora já afasta da borda) e o
+   vertical fica em 12px, que é o que dá o ritmo de lista. */
+                      className="card-entra flex items-center justify-between rounded-[6px] px-[8px] py-[12px] transition-colors hover:bg-[var(--color-accent)]"
+                      style={{ animationDelay: `${60 + Math.min(i, 6) * 45}ms` }}
                     >
                       <div className="flex items-center gap-[16px]">
                         {/* Avatar do desenvolvedor */}
@@ -508,57 +529,6 @@ export default function Dashboard() {
         </Card>
       </div>
 
-      {/* Recent Projects */}
-      <Card>
-        <CardHeader className="p-[24px]">
-          <CardTitle className="flex items-center gap-[8px]">
-            <TrendingUp className="h-[20px] w-[20px]" />
-            Projetos Recentes
-          </CardTitle>
-          <CardDescription>
-            Últimos projetos adicionados ao sistema
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="p-[24px] pt-0">
-          {recentProjects.length === 0 ? (
-            <p className="text-center py-[32px] text-[var(--color-muted-foreground)]">
-              Nenhum projeto encontrado.
-            </p>
-          ) : (
-            <div className="space-y-[16px]">
-              {recentProjects.map((project) => (
-                <div
-                  key={project.id}
-                  className="flex items-center justify-between p-[16px] rounded-[8px] border border-[var(--color-border)] hover:bg-[var(--color-accent)] transition-colors"
-                >
-                  <div className="flex items-center gap-[16px]">
-                    <div className="flex h-[40px] w-[40px] items-center justify-center rounded-[8px] bg-[var(--color-primary)]/10">
-                      <FolderKanban className="h-[20px] w-[20px] text-[var(--color-primary)]" />
-                    </div>
-                    <div>
-                      <p className="font-medium text-[var(--color-foreground)]">
-                        {project.nome}
-                      </p>
-                      <p className="text-sm text-[var(--color-muted-foreground)]">
-                        {project.sprint_name || 'Sem sprint'}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-[16px]">
-                    {project.desenvolvedor_name && (
-                      <div className="flex items-center gap-[8px] text-sm text-[var(--color-muted-foreground)]">
-                        <Users className="h-[16px] w-[16px]" />
-                        {project.desenvolvedor_name}
-                      </div>
-                    )}
-                    {getStatusBadge(project.status)}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-    </div>
+    </TelaComCarregamento>
   );
 }

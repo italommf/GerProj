@@ -8,7 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { DateTimePicker } from '@/components/ui/datetime-picker';
 import { UserSelect } from '@/components/ui/user-select';
-import { Loader2, Check, Settings, Plus, Pencil, Trash2, X, ChevronDown, ChevronUp, AlertTriangle, AlertCircle, ExternalLink } from 'lucide-react';
+import { Loader2, Check, Settings, Plus, Pencil, Trash2, X, ChevronDown, ChevronUp, AlertTriangle, AlertCircle, ExternalLink, Presentation } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -19,15 +19,30 @@ import {
 } from '@/components/ui/dialog';
 import { Badge } from '@/components/ui/badge';
 import { useAuth } from '@/context/AuthContext';
+import { hasPermission } from '@/lib/permissions';
 import api from '@/services/api';
 import { cardService, type Card as CardType, CARD_AREAS, CARD_TYPES, CARD_PRIORITIES, CARD_STATUSES } from '@/services/cardService';
 import { userService, type User as UserType } from '@/services/userService';
 import { weeklyPriorityService } from '@/services/weeklyPriorityService';
 import { cn, normalizeExternalUrl } from '@/lib/utils';
 import { ROUTES } from '@/routes';
+import { TelaComCarregamento } from '@/components/TelaComCarregamento';
+import { DailyMode } from '@/components/priorities/DailyMode';
+import { VerCardModal } from '@/components/VerCardModal';
 // Formatação de data sem dependência externa
 
-type CardData = {
+/**
+ * O card como a página o usa.
+ *
+ * ESTE TIPO ERA MAIS ESTREITO QUE O PAYLOAD. Os dois endpoints de prioridades
+ * serializam com `CardSerializer` completo (`views.py:1772` e o
+ * `serialize_card_with_priority` em `2379`), então descrição, área, tipo,
+ * responsável, script e `finalizado_em` SEMPRE chegaram — o tipo é que não os
+ * declarava, e por isso pareciam ausentes. Alargá-lo não custa nenhuma
+ * requisição nova; é o que permite o Daily Mode renderizar o card do kanban de
+ * verdade em vez de uma versão pobre.
+ */
+export type CardData = {
   id: string;
   nome: string;
   prioridade: string;
@@ -35,6 +50,19 @@ type CardData = {
   data_fim: string | null;
   status: string;
   status_display: string;
+  descricao?: string;
+  area?: string;
+  area_display?: string;
+  tipo?: string;
+  tipo_display?: string;
+  responsavel_name?: string;
+  responsavel_role?: string;
+  script_url?: string | null;
+  score_final?: string | number | null;
+  data_inicio?: string | null;
+  /** Instante real da conclusão, gravado por signal. NÃO é `updated_at`: este
+   * não sobe quando o card é editado depois de entregue. */
+  finalizado_em?: string | null;
   projeto?: number;
   projeto_detail?: {
     id: number;
@@ -53,6 +81,9 @@ const isCompleted = (status: string) => {
   return status === 'finalizado';
 };
 
+const sameId = (a: string | number | null | undefined, b: string | number | null | undefined) =>
+  String(a) === String(b);
+
 /** Etapa atual do card (Kanban), para exibir junto ao projeto. */
 function cardEtapaLabel(card: { status: string; status_display?: string | null }): string {
   const d = card.status_display?.trim();
@@ -60,7 +91,7 @@ function cardEtapaLabel(card: { status: string; status_display?: string | null }
   return CARD_STATUSES.find((s) => s.value === card.status)?.label ?? card.status;
 }
 
-type UserWithCards = {
+export type UserWithCards = {
   usuario: {
     id: string;
     username: string;
@@ -78,26 +109,24 @@ type UserWithCards = {
 export default function Priorities() {
   const navigate = useNavigate();
   const { user } = useAuth();
-  const isSupervisor = user?.role === 'supervisor' || user?.role === 'admin';
+  const isSupervisor = hasPermission(user, 'manage_weekly_priorities');
   const [usersWithCards, setUsersWithCards] = useState<UserWithCards[]>([]);
   const [loading, setLoading] = useState(true);
   const [periodo, setPeriodo] = useState<'dia' | 'semana'>('dia');
+  // MODO SEPARADO, e nao um terceiro valor de `periodo`. Ha dezesseis
+  // condicionais `periodo === 'dia'|'semana'` neste arquivo; um 'daily' ali
+  // dentro obrigaria a revisar todas, e cada uma esquecida vira um bug mudo.
+  // Sao perguntas diferentes: `periodo` e QUAIS cards; `modo` e COMO mostra.
+  //
+  // COMEÇA SEMPRE NO PADRÃO, e a escolha NÃO é guardada. O daily é o estado de
+  // uma reunião em andamento, não uma preferência de quem usa: sair da tela e
+  // voltar significa que a reunião acabou. (Havia um `dailyModePreference` em
+  // localStorage aqui, herdado do `dailyOnLoad` do protótipo — removido.)
+  const [modo, setModo] = useState<'padrao' | 'daily'>('padrao');
   const [viewCardDialogOpen, setViewCardDialogOpen] = useState(false);
   const [selectedCard, setSelectedCard] = useState<CardType | null>(null);
   const [cardLoading, setCardLoading] = useState(false);
   const [users, setUsers] = useState<UserType[]>([]);
-  const [cardFormData, setCardFormData] = useState({
-    nome: '',
-    descricao: '',
-    script_url: '',
-    area: 'backend',
-    tipo: 'feature',
-    prioridade: 'media',
-    status: 'a_desenvolver',
-    responsavel: '',
-    data_inicio: '',
-    data_fim: '',
-  });
   
   // Estados para modais de prioridades da semana
   const [definePriorityDialogOpen, setDefinePriorityDialogOpen] = useState(false);
@@ -129,10 +158,13 @@ export default function Priorities() {
   const [confirmClearPrioritiesOpen, setConfirmClearPrioritiesOpen] = useState(false);
 
   // Função para carregar dados
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent ?? false;
     try {
-      setLoading(true);
-      
+      if (!silent) {
+        setLoading(true);
+      }
+
       if (periodo === 'semana') {
         // Carregar prioridades da semana
         const response = await weeklyPriorityService.getPrioritiesView();
@@ -144,16 +176,18 @@ export default function Priorities() {
         const response = await api.get('/cards/priorities_view/', {
           params: { periodo }
         });
-        console.log('[Priorities] Dados recebidos:', response.data);
-        console.log('[Priorities] Total de usuários:', response.data?.length || 0);
         setUsersWithCards(response.data || []);
       }
     } catch (error: any) {
       console.error('Erro ao carregar prioridades:', error);
       console.error('Erro detalhado:', error.response?.data);
-      setUsersWithCards([]);
+      if (!silent) {
+        setUsersWithCards([]);
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [periodo]);
 
@@ -178,15 +212,14 @@ export default function Priorities() {
       
       if (relevantTypes.includes(notification.tipo)) {
         console.log('[Priorities] Notificação relevante recebida, recarregando dados:', notification.tipo);
-        loadData();
+        loadData({ silent: true });
       }
     };
 
     const handleWeeklyPriorityUpdated = (event: CustomEvent) => {
       console.log('[Priorities] Prioridade semanal atualizada, recarregando dados:', event.detail);
-      // Recarregar dados quando uma prioridade semanal for atualizada
       if (periodo === 'semana') {
-        loadData();
+        loadData({ silent: true });
       }
     };
 
@@ -246,43 +279,36 @@ export default function Priorities() {
 
   // Função para abrir modal de definir prioridade
   const handleDefinePriority = async (user: UserWithCards['usuario']) => {
+    const userObj = users.find(u => sameId(u.id, user.id));
+    setSelectedUserForPriority(
+      userObj ?? ({
+        id: String(user.id),
+        username: user.username,
+        first_name: user.first_name,
+        last_name: user.last_name,
+        email: user.email,
+        role: user.role,
+      } as UserType)
+    );
+    setSelectedCardsForPriority([]);
+    setAvailableCards([]);
+    setDefinePriorityDialogOpen(true);
+    setLoadingCards(true);
+
     try {
-      setLoadingCards(true);
-      const userObj = users.find(u => u.id === user.id);
-      setSelectedUserForPriority(userObj || null);
-      
-      // Carregar cards do usuário
-      const allCards = await cardService.getAll();
-      const userCards = allCards.filter(card => 
-        card.responsavel === user.id && 
-        card.status !== 'finalizado' && 
-        card.status !== 'inviabilizado'
+      const { available_cards, selected_card_ids } =
+        await weeklyPriorityService.getDefinePriorityOptions(String(user.id));
+
+      setAvailableCards(available_cards as unknown as CardType[]);
+      const selectedIds = new Set(selected_card_ids.map(String));
+      setSelectedCardsForPriority(
+        available_cards.filter(card => selectedIds.has(String(card.id))) as unknown as CardType[]
       );
-      setAvailableCards(userCards);
-      
-      // Pre-selecionar os cards que já têm prioridade semanal definida
-      const hoje = new Date();
-      const diasAteSegunda = hoje.getDay() === 0 ? 6 : hoje.getDay() - 1;
-      const segundaFeira = new Date(hoje);
-      segundaFeira.setDate(hoje.getDate() - diasAteSegunda);
-      const semanaInicio = segundaFeira.toISOString().split('T')[0];
-      
-      const currentWeekPriorities = await weeklyPriorityService.getAll({ semana: semanaInicio });
-      const existingPriorities = currentWeekPriorities.filter(p => String(p.usuario) === String(user.id));
-      
-      if (existingPriorities.length > 0) {
-        const existingCards = existingPriorities
-          .map(p => userCards.find(c => String(c.id) === String(p.card)))
-          .filter((c): c is CardType => c !== undefined);
-        console.log('[Priorities] Pré-selecionando cards:', existingCards.map(c => c.id));
-        setSelectedCardsForPriority(existingCards);
-      } else {
-        setSelectedCardsForPriority([]);
-      }
-      
-      setDefinePriorityDialogOpen(true);
     } catch (error) {
       console.error('Erro ao carregar cards:', error);
+      setDefinePriorityDialogOpen(false);
+      setErrorMessage('Erro ao carregar cards do usuário. Tente novamente.');
+      setErrorModalOpen(true);
     } finally {
       setLoadingCards(false);
     }
@@ -302,28 +328,19 @@ export default function Priorities() {
       const semanaInicio = segundaFeira.toISOString().split('T')[0];
       
       const existingPriorities = await weeklyPriorityService.getAll({ semana: semanaInicio });
-      const existingForUser = existingPriorities.filter(p => p.usuario === selectedUserForPriority.id);
+      const existingForUser = existingPriorities.filter(p =>
+        sameId(p.usuario, selectedUserForPriority.id)
+      );
       
       // Deletar todas as prioridades
       for (const priority of existingForUser) {
         await weeklyPriorityService.delete(priority.id);
       }
-      
-      await loadData();
-      
-      // Disparar evento customizado para atualização em tempo real
-      window.dispatchEvent(
-        new CustomEvent('weeklyPriorityUpdated', {
-          detail: {
-            usuario: selectedUserForPriority.id,
-            action: 'deleted_all'
-          }
-        })
-      );
-      
+
       setDefinePriorityDialogOpen(false);
       setSelectedUserForPriority(null);
       setSelectedCardsForPriority([]);
+      await loadData({ silent: true });
       return;
     }
     
@@ -369,7 +386,7 @@ export default function Priorities() {
       const createPromises = cardsToCreate.map(async (cardId) => {
         try {
           await weeklyPriorityService.create({
-            usuario: selectedUserForPriority.id,
+            usuario: String(selectedUserForPriority.id),
             card: cardId,
             semana_inicio: semanaInicio,
             semana_fim: semanaFim,
@@ -398,23 +415,11 @@ export default function Priorities() {
       for (const priority of cardsToDelete) {
         await weeklyPriorityService.delete(priority.id);
       }
-      
-      // Recarregar dados
-      await loadData();
-      
-      // Disparar evento customizado para atualização em tempo real
-      window.dispatchEvent(
-        new CustomEvent('weeklyPriorityUpdated', {
-          detail: {
-            usuario: selectedUserForPriority.id,
-            action: 'saved'
-          }
-        })
-      );
-      
+
       setDefinePriorityDialogOpen(false);
       setSelectedUserForPriority(null);
       setSelectedCardsForPriority([]);
+      await loadData({ silent: true });
     } catch (error) {
       console.error('Erro ao salvar prioridade:', error);
       setErrorMessage('Erro ao salvar prioridade. Tente novamente.');
@@ -510,19 +515,9 @@ export default function Priorities() {
       // Deletar todas as prioridades do usuário
       if (userPriorities.length > 0) {
         await Promise.all(userPriorities.map(p => weeklyPriorityService.delete(p.id)));
-        await loadData();
-        
-        // Disparar evento customizado para atualização em tempo real
-        window.dispatchEvent(
-          new CustomEvent('weeklyPriorityUpdated', {
-            detail: {
-              usuario: priorityToDelete.userId,
-              action: 'deleted'
-            }
-          })
-        );
+        await loadData({ silent: true });
       }
-      
+
       setDeletePriorityDialogOpen(false);
       setPriorityToDelete(null);
     } catch (error) {
@@ -534,27 +529,34 @@ export default function Priorities() {
     }
   };
 
-  const handleCardClick = async (cardId: string) => {
-    try {
+  /**
+   * Abre o modal de leitura do card.
+   *
+   * O DIALOG ABRE ANTES DA BUSCA, e não depois. Antes o `setViewCardDialogOpen`
+   * vinha DEPOIS do `await`: o clique ficava um a dois segundos sem resposta
+   * nenhuma na tela, e o ramo `cardLoading` que o próprio dialog já tinha nunca
+   * chegava a aparecer, porque quando ele abria o carregamento já tinha
+   * terminado.
+   *
+   * E quando a tela JÁ TEM o card, ele é pintado na hora. Os dois endpoints de
+   * prioridades serializam com `CardSerializer` completo — o mesmo que
+   * `getById` devolve —, então o objeto da lista tem os mesmos campos. A busca
+   * continua acontecendo, mas como confirmação: se algo mudou no servidor desde
+   * a carga da página, o modal se corrige sozinho.
+   */
+  const handleCardClick = async (cardId: string, cardConhecido?: CardData) => {
+    setViewCardDialogOpen(true);
+
+    if (cardConhecido) {
+      setSelectedCard(cardConhecido as unknown as CardType);
+    } else {
+      setSelectedCard(null);
       setCardLoading(true);
+    }
+
+    try {
       const card = await cardService.getById(cardId);
       setSelectedCard(card);
-      
-      // Preencher formData com os dados do card
-      setCardFormData({
-        nome: card.nome || '',
-        descricao: card.descricao || '',
-        script_url: card.script_url || '',
-        area: card.area || 'backend',
-        tipo: card.tipo || 'feature',
-        prioridade: card.prioridade || 'media',
-        status: card.status || 'a_desenvolver',
-        responsavel: card.responsavel || '',
-        data_inicio: card.data_inicio || '',
-        data_fim: card.data_fim || '',
-      });
-      
-      setViewCardDialogOpen(true);
     } catch (error) {
       console.error('Erro ao carregar card:', error);
     } finally {
@@ -562,25 +564,38 @@ export default function Priorities() {
     }
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-[var(--color-primary)]" />
-      </div>
-    );
-  }
-
   return (
-    <div className="space-y-[24px]">
-      <div>
+    <TelaComCarregamento
+      carregando={loading}
+      mensagem="Carregando prioridades…"
+      className={cn(
+        'space-y-[24px]',
+        // ALTURA DE UMA TELA, SÓ NO DAILY. A grade cresce e rola a página de
+        // propósito; o daily rola POR DENTRO das colunas, e para isso precisa
+        // de uma altura definida para dividir entre elas — sem ela o `flex-1`
+        // das colunas não tem contra o que se medir e quem rola é a página.
+        //
+        // `100vh - 64px - 64px` é o desconto que GeekDay, Support,
+        // ProjectDetails e SprintDetails já usam: cabeçalho (64) e o respiro
+        // vertical do `<main>` (32 em cima + 32 embaixo).
+        //
+        // A PARTIR DE `lg`, e não sempre: em tela estreita as três colunas
+        // empilham, e prender a altura ali daria três caixinhas de rolagem uma
+        // embaixo da outra — pior do que rolar a página.
+        modo === 'daily' && 'flex flex-col lg:h-[calc(100vh-64px-64px)] lg:min-h-0',
+      )}
+    >
+      <div className="shrink-0">
         <h1 className="text-2xl font-bold text-[var(--color-foreground)]">Prioridades</h1>
         <p className="text-sm text-[var(--color-muted-foreground)] mt-1">
-          Visualize os cards em desenvolvimento de cada pessoa da equipe
+          {modo === 'daily'
+            ? 'Uma pessoa por vez, com o que está em desenvolvimento e o que foi entregue'
+            : 'Visualize os cards em desenvolvimento de cada pessoa da equipe'}
         </p>
       </div>
 
       {/* Tabs para alternar entre Dia e Semana */}
-      <div className="flex gap-[8px] border-b border-[var(--color-border)]">
+      <div className="flex shrink-0 gap-[8px] border-b border-[var(--color-border)]">
         <Button
           variant="ghost"
           onClick={() => setPeriodo('dia')}
@@ -595,7 +610,14 @@ export default function Priorities() {
         </Button>
         <Button
           variant="ghost"
-          onClick={() => setPeriodo('semana')}
+          onClick={() => {
+            setPeriodo('semana');
+            // O DAILY É SÓ DO DIA. A reunião fala do que está acontecendo
+            // agora; a aba da semana é planejamento, e o formato de uma pessoa
+            // por vez não responde a essa pergunta. Desligado aqui, e não num
+            // efeito que observa `periodo`, para não disparar um render extra.
+            setModo('padrao');
+          }}
           className={cn(
             "rounded-none border-b-2 border-transparent px-[16px] py-[8px] h-auto",
             periodo === 'semana'
@@ -605,8 +627,14 @@ export default function Priorities() {
         >
           Prioridades da Semana
         </Button>
+
+        {/* Empurra o que vem depois para a direita. Estava no `ml-auto` do
+            bloco de supervisor, que so existe em `periodo === 'semana'` - com o
+            seletor de modo tambem la, dois `ml-auto` na mesma linha abririam um
+            vao entre eles. Um espacador so resolve nos dois periodos. */}
+        <div className="flex-1" />
         {isSupervisor && periodo === 'semana' && (
-          <div className="ml-auto flex items-center gap-[8px]">
+          <div className="flex items-center gap-[8px]">
             <Button
               variant="ghost"
               size="sm"
@@ -650,9 +678,52 @@ export default function Priorities() {
             </Button>
           </div>
         )}
+
+        {/* ── Daily Mode ──
+            SELETOR, e nao uma terceira aba. As abas escolhem QUAIS cards (os de
+            hoje ou os da semana); isto escolhe COMO eles aparecem, e vale para
+            as duas. Virar aba faria parecer um terceiro periodo. */}
+        {periodo === 'dia' && (
+        <button
+          type="button"
+          onClick={() => setModo(modo === 'daily' ? 'padrao' : 'daily')}
+          aria-pressed={modo === 'daily'}
+          title="Conduz a daily uma pessoa por vez"
+          className={cn(
+            'mb-[8px] flex items-center gap-[10px] rounded-full border py-[6px] pl-[14px] pr-[8px] transition-colors',
+            modo === 'daily'
+              ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/15 text-[var(--color-primary)]'
+              : 'border-[var(--color-border)] text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)]',
+          )}
+        >
+          <Presentation className="h-[16px] w-[16px]" />
+          <span className="text-[13px] font-semibold">Daily Mode</span>
+          {/* Mesma chavinha do tema, em Layout.tsx: transicao no transform, e
+              nao em `margin-left`, que forcaria layout a cada quadro. */}
+          <span
+            className={cn(
+              'flex h-[18px] w-[34px] items-center rounded-full p-[2px] transition-colors duration-200',
+              modo === 'daily' ? 'bg-[var(--color-primary)]' : 'bg-[var(--color-muted)]',
+            )}
+          >
+            <span
+              className={cn(
+                'h-[14px] w-[14px] rounded-full bg-white transition-transform duration-200 ease-out',
+                modo === 'daily' ? 'translate-x-[16px]' : 'translate-x-0',
+              )}
+            />
+          </span>
+        </button>
+        )}
       </div>
 
-      {usersWithCards.length === 0 ? (
+      {modo === 'daily' ? (
+        <DailyMode
+          usuarios={usersWithCards}
+          usuarioLogadoId={user?.id}
+          onCardClick={handleCardClick}
+        />
+      ) : usersWithCards.length === 0 ? (
         <Card>
           <CardContent className="py-8 text-center text-[var(--color-muted-foreground)]">
             Nenhum usuário encontrado
@@ -660,7 +731,7 @@ export default function Priorities() {
         </Card>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-[16px]">
-          {usersWithCards.map((userData) => {
+          {usersWithCards.map((userData, iEntrada) => {
             // Separar cards em desenvolvimento dos concluídos
             const cardsEmDesenvolvimento = userData.cards.filter(card => !isCompleted(card.status));
             const cardsConcluidos = userData.cards.filter(card => isCompleted(card.status));
@@ -671,14 +742,21 @@ export default function Priorities() {
             const temPrioridadeSemanal = periodo === 'semana' && userData.cards.some(card => card.weekly_priority);
             
             return (
-              <Card key={userData.usuario.id} className="p-[16px] relative">
+              <Card
+                key={userData.usuario.id}
+                className="card-entra p-[16px] relative"
+                style={{ animationDelay: `${60 + Math.min(iEntrada, 6) * 45}ms` }}
+              >
                 {/* Botões de editar/excluir no canto superior direito do card - apenas quando há prioridades definidas e semana não está fechada */}
                 {isSupervisor && periodo === 'semana' && temPrioridadeSemanal && !semanaFechada && (
                   <div className="absolute top-[8px] right-[8px] flex items-center gap-[2px] z-10">
                     <Button
                       variant="ghost"
                       size="icon"
-                      onClick={() => handleDefinePriority(userData.usuario)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDefinePriority(userData.usuario);
+                      }}
                       className="h-[24px] w-[24px]"
                       title="Editar prioridades"
                     >
@@ -720,7 +798,10 @@ export default function Priorities() {
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={() => handleDefinePriority(userData.usuario)}
+                          onClick={(e) => {
+                        e.stopPropagation();
+                        handleDefinePriority(userData.usuario);
+                      }}
                           className="mt-[8px] h-auto px-[12px] py-[6px] text-xs"
                         >
                           <Plus className="h-[12px] w-[12px] mr-[4px]" />
@@ -732,7 +813,10 @@ export default function Priorities() {
                           <Button
                             variant="ghost"
                             size="icon"
-                            onClick={() => handleDefinePriority(userData.usuario)}
+                            onClick={(e) => {
+                        e.stopPropagation();
+                        handleDefinePriority(userData.usuario);
+                      }}
                             className="h-[24px] w-[24px]"
                             title="Editar prioridade"
                           >
@@ -811,7 +895,7 @@ export default function Priorities() {
                                         "text-sm font-medium cursor-pointer hover:underline",
                                         isConcluido ? "text-green-500" : "text-red-500"
                                       )}
-                                      onClick={() => handleCardClick(card.id)}
+                                      onClick={() => handleCardClick(card.id, card)}
                                     >
                                       {card.nome}
                                     </p>
@@ -845,7 +929,10 @@ export default function Priorities() {
                                   <Button
                                     variant="outline"
                                     size="sm"
-                                    onClick={() => handleDefinePriority(userData.usuario)}
+                                    onClick={(e) => {
+                        e.stopPropagation();
+                        handleDefinePriority(userData.usuario);
+                      }}
                                     className="mt-[8px] h-auto px-[12px] py-[6px] text-xs"
                                   >
                                     <Plus className="h-[12px] w-[12px] mr-[4px]" />
@@ -954,7 +1041,7 @@ export default function Priorities() {
                                       "text-sm font-medium cursor-pointer hover:underline",
                                       textColorClass
                                     )}
-                                    onClick={() => handleCardClick(card.id)}
+                                    onClick={() => handleCardClick(card.id, card)}
                                   >
                                     {card.nome}
                                   </p>
@@ -1009,34 +1096,30 @@ export default function Priorities() {
                 
                 {/* Cards concluídos da semana - seção separada que expande independentemente - sempre no final */}
                 {/* Só mostrar se a semana NÃO estiver fechada */}
-                {periodo === 'semana' && !semanaFechada && (() => {
-                  // Filtrar apenas cards concluídos que são prioridades da semana
-                  const cardsConcluidosPrioridades = cardsConcluidos.filter(card => card.weekly_priority);
-                  return (
-                    <div className="mt-[8px] border-t border-[var(--color-border)] pt-[8px]">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (cardsConcluidosPrioridades.length > 0) {
-                            setSelectedUserForExpansion(userData.usuario);
-                          }
-                        }}
-                        disabled={cardsConcluidosPrioridades.length === 0}
-                        className={cn(
-                          "w-full flex items-center gap-[8px] text-sm transition-colors text-left",
-                          cardsConcluidosPrioridades.length > 0
-                            ? "text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] cursor-pointer"
-                            : "text-[var(--color-muted-foreground)] opacity-50 cursor-not-allowed"
-                        )}
-                      >
-                        <ChevronDown className="h-[16px] w-[16px] shrink-0" />
-                        <span className="flex-1">
-                          {cardsConcluidosPrioridades.length} card{cardsConcluidosPrioridades.length !== 1 ? 's' : ''} concluído{cardsConcluidosPrioridades.length !== 1 ? 's' : ''} da prioridade{cardsConcluidosPrioridades.length > 0 ? ', expanda para detalhes' : ''}
-                        </span>
-                      </button>
-                    </div>
-                  );
-                })()}
+                {periodo === 'semana' && !semanaFechada && (
+                  <div className="mt-[8px] border-t border-[var(--color-border)] pt-[8px]">
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (cardsConcluidos.length > 0) {
+                          setSelectedUserForExpansion(userData.usuario);
+                        }
+                      }}
+                      disabled={cardsConcluidos.length === 0}
+                      className={cn(
+                        "w-full flex items-center gap-[8px] text-sm transition-colors text-left",
+                        cardsConcluidos.length > 0
+                          ? "text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] cursor-pointer"
+                          : "text-[var(--color-muted-foreground)] opacity-50 cursor-not-allowed"
+                      )}
+                    >
+                      <ChevronDown className="h-[16px] w-[16px] shrink-0" />
+                      <span className="flex-1">
+                        {cardsConcluidos.length} card{cardsConcluidos.length !== 1 ? 's' : ''} concluído{cardsConcluidos.length !== 1 ? 's' : ''} nos últimos 7 dias{cardsConcluidos.length > 0 ? ', expanda para detalhes' : ''}
+                      </span>
+                    </button>
+                  </div>
+                )}
               </Card>
             );
           })}
@@ -1044,227 +1127,18 @@ export default function Priorities() {
       )}
 
       {/* Modal de Visualização do Card */}
-      <Dialog open={viewCardDialogOpen} onOpenChange={(open) => {
-        setViewCardDialogOpen(open);
-        if (!open) {
-          setSelectedCard(null);
-        }
-      }}>
-        <DialogContent onClose={() => {
+      {/* O card em leitura: componente compartilhado com a tela de Score.
+          Eram 221 linhas aqui dentro; duplica-las la teria criado dois
+          formularios do mesmo card, para divergirem sem ninguem notar. */}
+      <VerCardModal
+        aberto={viewCardDialogOpen}
+        onClose={() => {
           setViewCardDialogOpen(false);
           setSelectedCard(null);
-        }} className="max-w-[600px]">
-          <DialogHeader>
-            <DialogTitle>Ver Card</DialogTitle>
-            <DialogDescription>
-              Visualize as informações do card (somente visualização)
-            </DialogDescription>
-          </DialogHeader>
-
-          {cardLoading ? (
-            <div className="flex items-center justify-center py-8">
-              <Loader2 className="h-8 w-8 animate-spin text-[var(--color-primary)]" />
-            </div>
-          ) : (
-            <form className="space-y-[16px] mt-[16px] max-h-[70vh] overflow-y-auto pr-[8px]">
-              <div className="space-y-[8px]">
-                <Label htmlFor="card-nome">Nome do Card *</Label>
-                <Input
-                  id="card-nome"
-                  placeholder="Ex: Certidões PE"
-                  value={cardFormData.nome}
-                  onChange={() => {}}
-                  required
-                  disabled={true}
-                />
-              </div>
-
-              <div className="space-y-[8px]">
-                <Label htmlFor="card-descricao">Descrição / Instruções</Label>
-                <Textarea
-                  id="card-descricao"
-                  placeholder="Descreva o card, instruções detalhadas, requisitos, etc..."
-                  value={cardFormData.descricao}
-                  onChange={() => {}}
-                  rows={4}
-                  disabled={true}
-                />
-              </div>
-
-              <div className="space-y-[8px] rounded-lg border border-[var(--color-border)] p-[12px]">
-                <div className="space-y-[6px]">
-                  <Label>Link do Script</Label>
-                  {cardFormData.script_url ? (
-                    <a
-                      href={normalizeExternalUrl(cardFormData.script_url)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-[6px] rounded-md bg-[var(--color-accent)] px-[10px] py-[6px] text-sm text-[var(--color-primary)] underline underline-offset-2 hover:opacity-75 break-all"
-                    >
-                      <ExternalLink className="h-[13px] w-[13px] shrink-0" />
-                      {cardFormData.script_url}
-                    </a>
-                  ) : (
-                    <p className="text-xs text-[var(--color-muted-foreground)]">Sem script.</p>
-                  )}
-                </div>
-
-                {selectedCard?.links && selectedCard.links.length > 0 && (
-                  <>
-                    <div className="border-t border-[var(--color-border)]" />
-                    <div className="space-y-[6px]">
-                      <Label>Links adicionais</Label>
-                      <div className="space-y-[4px]">
-                        {selectedCard.links.map((link, idx) => (
-                          <a
-                            key={idx}
-                            href={normalizeExternalUrl(link.url)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={link.url}
-                            className="flex items-center gap-[6px] rounded-md bg-[var(--color-accent)] px-[10px] py-[6px] text-sm text-[var(--color-primary)] underline underline-offset-2 hover:opacity-75"
-                          >
-                            <ExternalLink className="h-[13px] w-[13px] shrink-0" />
-                            <span className="flex-1 truncate">{link.label.trim() ? link.label : link.url}</span>
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-[16px]">
-                <div className="space-y-[8px]">
-                  <Label htmlFor="card-area">Área *</Label>
-                  <select
-                    id="card-area"
-                    className="flex h-[40px] w-full rounded-[8px] border border-[var(--color-input)] bg-[var(--color-background)] px-[12px] py-[8px] text-sm ring-offset-[var(--color-background)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-ring)] focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                    value={cardFormData.area}
-                    onChange={() => {}}
-                    required
-                    disabled={true}
-                  >
-                    {CARD_AREAS.map((area) => (
-                      <option key={area.value} value={area.value}>{area.label}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="space-y-[8px]">
-                  <Label htmlFor="card-tipo">Tipo *</Label>
-                  <select
-                    id="card-tipo"
-                    className="flex h-[40px] w-full rounded-[8px] border border-[var(--color-input)] bg-[var(--color-background)] px-[12px] py-[8px] text-sm ring-offset-[var(--color-background)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-ring)] focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                    value={cardFormData.tipo}
-                    onChange={() => {}}
-                    required
-                    disabled={true}
-                  >
-                    {CARD_TYPES.map((tipo) => (
-                      <option key={tipo.value} value={tipo.value}>{tipo.label}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-[16px]">
-                <div className="space-y-[8px]">
-                  <Label htmlFor="card-prioridade">Prioridade *</Label>
-                  <select
-                    id="card-prioridade"
-                    className="flex h-[40px] w-full rounded-[8px] border border-[var(--color-input)] bg-[var(--color-background)] px-[12px] py-[8px] text-sm ring-offset-[var(--color-background)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-ring)] focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                    value={cardFormData.prioridade}
-                    onChange={() => {}}
-                    required
-                    disabled={true}
-                  >
-                    {CARD_PRIORITIES.map((prioridade) => (
-                      <option key={prioridade.value} value={prioridade.value}>{prioridade.label}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="space-y-[8px]">
-                  <Label htmlFor="card-status">Status *</Label>
-                  <select
-                    id="card-status"
-                    className="flex h-[40px] w-full rounded-[8px] border border-[var(--color-input)] bg-[var(--color-background)] px-[12px] py-[8px] text-sm ring-offset-[var(--color-background)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-ring)] focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                    value={cardFormData.status}
-                    onChange={() => {}}
-                    required
-                    disabled={true}
-                  >
-                    {CARD_STATUSES.map((status) => (
-                      <option key={status.value} value={status.value}>{status.label}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="space-y-[8px]">
-                <Label htmlFor="card-responsavel">Responsável</Label>
-                <UserSelect
-                  users={users}
-                  value={cardFormData.responsavel || ''}
-                  onChange={() => {}}
-                  disabled={true}
-                  placeholder="Selecione um responsável"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-[16px]">
-                <div className="space-y-[8px]">
-                  <Label htmlFor="card-data_inicio">Data e Hora de Início</Label>
-                  <DateTimePicker
-                    id="card-data_inicio"
-                    value={cardFormData.data_inicio}
-                    onChange={() => {}}
-                    disabled={true}
-                  />
-                  <p className="text-xs text-[var(--color-muted-foreground)]">
-                    Preenchida automaticamente com a data e hora atual
-                  </p>
-                </div>
-
-                <div className="space-y-[8px]">
-                  <Label htmlFor="card-data_fim">Data e Hora de Entrega</Label>
-                  <DateTimePicker
-                    id="card-data_fim"
-                    value={cardFormData.data_fim}
-                    onChange={() => {}}
-                    disabled={true}
-                  />
-                </div>
-              </div>
-
-              <DialogFooter>
-                <Button 
-                  type="button" 
-                  variant="outline" 
-                  onClick={() => {
-                    setViewCardDialogOpen(false);
-                    setSelectedCard(null);
-                  }}
-                >
-                  Fechar
-                </Button>
-                {selectedCard?.projeto && (
-                  <Button 
-                    type="button"
-                    onClick={() => {
-                      setViewCardDialogOpen(false);
-                      navigate(ROUTES.projeto(String(selectedCard.projeto)));
-                    }}
-                  >
-                    Ir para Projeto
-                  </Button>
-                )}
-              </DialogFooter>
-            </form>
-          )}
-        </DialogContent>
-      </Dialog>
+        }}
+        card={selectedCard}
+        carregando={cardLoading}
+      />
 
       {/* Modal para definir prioridade da semana */}
       {isSupervisor && periodo === 'semana' && (
@@ -1296,7 +1170,7 @@ export default function Priorities() {
                     )}
                     <div className="space-y-[8px] max-h-[50vh] overflow-y-auto">
                       {availableCards.map((card) => {
-                      const isSelected = selectedCardsForPriority.some(c => c.id === card.id);
+                      const isSelected = selectedCardsForPriority.some(c => sameId(c.id, card.id));
                       return (
                         <div
                           key={card.id}
@@ -1309,7 +1183,7 @@ export default function Priorities() {
                           onClick={() => {
                             if (isSelected) {
                               // Remover da seleção
-                              setSelectedCardsForPriority(prev => prev.filter(c => c.id !== card.id));
+                              setSelectedCardsForPriority(prev => prev.filter(c => !sameId(c.id, card.id)));
                             } else {
                               // Adicionar à seleção
                               setSelectedCardsForPriority(prev => [...prev, card]);
@@ -1625,32 +1499,25 @@ export default function Priorities() {
               </DialogTitle>
               <DialogDescription>
                 {(() => {
-                  const userCards = usersWithCards.find(u => u.usuario.id === selectedUserForExpansion.id);
+                  const userCards = usersWithCards.find(u => sameId(u.usuario.id, selectedUserForExpansion.id));
                   if (!userCards) return '';
                   
                   if (periodo === 'dia') {
                     const concluidos = userCards.cards.filter(card => isCompleted(card.status)) || [];
                     return `${concluidos.length} card${concluidos.length !== 1 ? 's' : ''} concluído${concluidos.length !== 1 ? 's' : ''} hoje`;
                   } else {
-                    // Para semana, filtrar apenas os que são prioridades da semana
-                    const concluidos = userCards.cards.filter(card => isCompleted(card.status) && card.weekly_priority) || [];
-                    return `${concluidos.length} card${concluidos.length !== 1 ? 's' : ''} concluído${concluidos.length !== 1 ? 's' : ''} da prioridade`;
+                    const concluidos = userCards.cards.filter(card => isCompleted(card.status)) || [];
+                    return `${concluidos.length} card${concluidos.length !== 1 ? 's' : ''} concluído${concluidos.length !== 1 ? 's' : ''} nos últimos 7 dias`;
                   }
                 })()}
               </DialogDescription>
             </DialogHeader>
             <div className="mt-[16px] space-y-[12px]">
               {(() => {
-                const userCards = usersWithCards.find(u => u.usuario.id === selectedUserForExpansion.id);
+                const userCards = usersWithCards.find(u => sameId(u.usuario.id, selectedUserForExpansion.id));
                 if (!userCards) return null;
                 
-                let concluidos: CardData[];
-                if (periodo === 'dia') {
-                  concluidos = userCards.cards.filter(card => isCompleted(card.status)) || [];
-                } else {
-                  // Para semana, filtrar apenas os que são prioridades da semana
-                  concluidos = userCards.cards.filter(card => isCompleted(card.status) && card.weekly_priority) || [];
-                }
+                const concluidos = userCards.cards.filter(card => isCompleted(card.status)) || [];
                 
                 if (concluidos.length === 0) {
                   return (
@@ -1664,14 +1531,21 @@ export default function Priorities() {
                   <div
                     key={card.id}
                     className="p-[12px] rounded-[8px] border border-[var(--color-border)] bg-[var(--color-card)] hover:bg-[var(--color-accent)] transition-colors cursor-pointer"
-                    onClick={() => handleCardClick(card.id)}
+                    onClick={() => handleCardClick(card.id, card)}
                   >
                     <div className="flex items-start gap-[8px]">
                       <Check className="h-[16px] w-[16px] text-green-500 shrink-0 mt-[2px]" strokeWidth={3} />
                       <div className="flex-1 min-w-0">
-                        <p className="text-sm font-medium text-green-500">
-                          {card.nome}
-                        </p>
+                        <div className="flex items-center gap-[8px] flex-wrap">
+                          <p className="text-sm font-medium text-green-500">
+                            {card.nome}
+                          </p>
+                          {card.weekly_priority && (
+                            <Badge variant="secondary" className="text-[10px] px-[6px] py-0">
+                              Prioridade da semana
+                            </Badge>
+                          )}
+                        </div>
                         {card.projeto_detail?.nome && (
                           <p className="text-xs text-[var(--color-muted-foreground)] mt-[4px]">
                             {card.projeto_detail.nome} - {cardEtapaLabel(card)}
@@ -1694,6 +1568,6 @@ export default function Priorities() {
           </DialogContent>
         </Dialog>
       )}
-    </div>
+    </TelaComCarregamento>
   );
 }

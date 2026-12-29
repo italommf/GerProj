@@ -1,16 +1,21 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
+import { useParams, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
+import { hasPermission } from '@/lib/permissions';
+import { useSprintKanbanWebSocket, type KanbanChangedEvent } from '@/hooks/useSprintKanbanWebSocket';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { CardAnexosSection } from '@/components/CardAnexosSection';
+import { CardFeedbackSection } from '@/components/CardFeedbackSection';
+import { isProjetoMonitoramento } from '@/lib/monitoramentoFeedback';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
-import { DateInput } from '@/components/ui/date-input';
 import { DateTimePicker } from '@/components/ui/datetime-picker';
 import { Textarea } from '@/components/ui/textarea';
 import { UserSelect } from '@/components/ui/user-select';
 import { RequestDueDateChangeModal } from '@/components/RequestDueDateChangeModal';
+import { RequestCardReopenModal } from '@/components/RequestCardReopenModal';
 import { SprintPeriodHelpNote } from '@/components/SprintPeriodHelpNote';
 import {
   Dialog,
@@ -27,26 +32,63 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { sprintService } from '@/services/sprintService';
+import { sprintService, type SprintBundle } from '@/services/sprintService';
+import { cachedFetch, invalidateCache, METRICS_BUNDLE_CACHE_KEY } from '@/lib/cachedFetch';
+import { entregueAtrasado, instanteDoVeredito, prazoVencido } from '@/lib/prazoDoCard';
 import { projectService } from '@/services/projectService';
-import { cardService, CARD_AREAS, CARD_TYPES, CARD_PRIORITIES, CARD_STATUSES } from '@/services/cardService';
+import {
+  cardService, CARD_STATUSES, CARD_AREAS, CARD_TYPES, CARD_PRIORITIES,
+  CARD_AREAS_ATUAIS, CARD_AREAS_ANTIGAS, CARD_TYPES_ATUAIS, CARD_TYPES_ANTIGOS,
+  CARD_PRIORITIES_ATUAIS, CARD_PRIORITIES_ANTIGAS, opcoesDoCampo, ehOpcaoAtual,
+} from '@/services/cardService';
+import { CamposNovosCard } from '@/components/CamposNovosCard';
+import { SolicitarMudancaDeData } from '@/components/SolicitarMudancaDeData';
+import { datasTravadas, impedimentoParaConcluir } from '@/lib/datasTravadas';
+import { DescricaoDoCard } from '@/components/DescricaoDoCard';
+import { HistoricoSprints } from '@/components/HistoricoSprints';
+import { VerCardModal } from '@/components/VerCardModal';
+import { SituacaoDoPrazo } from '@/components/SituacaoDoPrazo';
+import { CAMPOS_NOVOS_VAZIOS } from '@/lib/camposNovos';
+import { ordenarPorCards } from '@/lib/projetoSprint';
+import { GerenciarProjetosDialog } from '@/components/GerenciarProjetosDialog';
+import { usePendencias } from '@/hooks/usePendencias';
+import { abrirAprovacoes, filasQueAvalia } from '@/lib/aprovacoes';
+import { abrirDemandas } from '@/lib/demandas';
 import { userService } from '@/services/userService';
 import { cardLogService } from '@/services/cardLogService';
-import { cardTodoService } from '@/services/cardTodoService';
-import { getTodosByArea } from '@/constants/cardTodos';
-import { CardLogsModal, CARD_TIMELINE_LAYOUT_RESERVE_PX } from '@/components/CardLogsModal';
+import { cardPinService } from '@/services/cardPinService';
+import { CardLogsModal } from '@/components/CardLogsModal';
 import type { Sprint } from '@/services/sprintService';
 import type { Project } from '@/services/projectService';
 import type { Card as CardType, CardLink } from '@/services/cardService';
+import { opcoesDeStatus } from '@/lib/tabelaDeCards';
+import { createPortal } from 'react-dom';
+import {
+  DndContext, DragOverlay, PointerSensor, pointerWithin, useSensor, useSensors,
+} from '@dnd-kit/core';
+import {
+  ANIMACAO_DE_SOLTAR_ESTILINGUE, MEDICAO_DO_ARRASTO, assentarCard, marcarArrastoNoDocumento,
+} from '@/lib/arrastar';
+import { ArrastoEstilingue } from '@/components/kanban/ArrastoEstilingue';
+import { CartaoArrastavel, ColunaSoltavel } from '@/components/kanban/ArrastoPorStatus';
+import { PendenciaModal } from '@/components/PendenciaModal';
+import { ConclusaoModal } from '@/components/ConclusaoModal';
+import { decidirMovimento } from '@/lib/arrastoPorStatus';
+import { diferencaDeEtapas, ETAPAS_PADRAO, ordenarEtapas } from '@/lib/etapasIniciais';
+import { kanbanStageService, type KanbanStage } from '@/services/kanbanStageService';
 import type { User as UserType } from '@/services/userService';
 import { ROUTES } from '@/routes';
+import { lerAbrir, retornoPara } from '@/lib/voltar';
 import {
   Plus,
   Calendar,
   Clock,
   FolderKanban,
   Loader2,
+  MessageCircle,
   Pencil,
+  Pin,
+  PinOff,
   Trash2,
   Zap,
   Users,
@@ -73,15 +115,23 @@ import {
   FileSpreadsheet,
   Download,
   Filter,
+  Trophy,
+  ListChecks,
+  Share2,
+  ClipboardCheck,
+  Lightbulb,
 } from 'lucide-react';
 import { calcularDiasTotais, calcularDiasUteis, formatDate, formatDateTime } from '@/lib/dateUtils';
 import { ATRASADO_STATUS_BADGE } from '@/lib/dueDateBadgeClasses';
+import { QuickCreateCardModal } from '@/components/QuickCreateCardModal';
+import { CompartilharSetoresDialog } from '@/components/CompartilharSetoresDialog';
 import {
   fechamentoIsoToDatetimeLocal,
   datetimeLocalToFechamentoIso,
   isSprintPastFechamento,
   sprintFimDiaParaCalendario,
   sprintInicioDiaParaCalendario,
+  isSprintEmAndamentoJanela,
 } from '@/lib/sprintFechamento';
 import {
   getColumnDefsByGroup,
@@ -100,6 +150,7 @@ import {
   kanbanScriptLinkOnPastelClass,
 } from '@/lib/priorityColors';
 import { cn, normalizeExternalUrl } from '@/lib/utils';
+import { dadosBasicosFaltando, explicarPendencias, NOME_DO_DADO } from '@/lib/camposNovos';
 import {
   readShowPriorityColorsOnKanbanCards,
   SHOW_PRIORITY_COLORS_ON_KANBAN_CARDS_KEY,
@@ -124,9 +175,39 @@ const DEFAULT_SPRINT_STAGE_CONFIGS: ProjectStageConfig[] = [
   { id: 'inviabilizado', label: 'Inviabilizado', is_terminal: true, requires_required_data: false },
 ];
 
+/**
+ * Junta as etapas de vários projetos numa única lista de colunas, preservando a
+ * ordem relativa de cada projeto (usado em "Meus Cards → Por status").
+ *
+ * As etapas são POR PROJETO (cada um tem as suas, em ordem definida pelo
+ * supervisor), mas `Card.status` guarda a chave da etapa — então a mesma chave
+ * em dois projetos é a mesma coluna. Uma etapa nova entra logo depois da
+ * anterior do próprio projeto, e não no fim, para que "Em Homologação" não
+ * acabe depois de "Finalizado" só porque outro projeto a trouxe primeiro.
+ */
+function mesclarEtapas(listas: ProjectStageConfig[][]): ProjectStageConfig[] {
+  const out: ProjectStageConfig[] = [];
+  for (const lista of listas) {
+    let ultimo = -1;
+    for (const etapa of lista) {
+      const i = out.findIndex((e) => e.id === etapa.id);
+      if (i >= 0) {
+        ultimo = i;
+        continue;
+      }
+      out.splice(ultimo + 1, 0, etapa);
+      ultimo += 1;
+    }
+  }
+  return out;
+}
+
+/** Os status fixos mais as etapas do quadro (Backlog, Em Descoberta, Demandas Recebidas): sem elas não havia como filtrar o Backlog. */
+const OPCOES_DE_STATUS = opcoesDeStatus(CARD_STATUSES);
+
 /** Chars do maior rótulo do filtro de status + margem para ícone funil, seta e padding */
 const STATUS_FILTER_TRIGGER_CH =
-  Math.max('Todos os status'.length, ...CARD_STATUSES.map((s) => s.label.length)) + 11;
+  Math.max('Todos os status'.length, ...OPCOES_DE_STATUS.map((s) => s.label.length)) + 11;
 
 // Nome exibido para usuários: Primeiro nome + primeiro sobrenome
 const getShortDisplayName = (user: UserType): string => {
@@ -143,6 +224,11 @@ const getShortDisplayName = (user: UserType): string => {
   return name || user.username || '';
 };
 
+/** Por quanto tempo a marca de "eu já apliquei este card" vale. Fora do
+ *  componente: dentro, um `useCallback([])` capturaria a constante do primeiro
+ *  render, o que funciona por acidente e confunde quem lê. */
+const VALIDADE_DA_MARCA_MS = 15_000;
+
 export default function SprintDetails() {
   const { sprintId, cardId } = useParams<{ sprintId: string; cardId?: string }>();
   const navigate = useNavigate();
@@ -150,6 +236,138 @@ export default function SprintDetails() {
   const [sprint, setSprint] = useState<Sprint | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [cards, setCards] = useState<CardType[]>([]);
+  // Atalhos rápidos (mesmos do Dashboard).
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  // Quem volta de um projeto aberto por Gerenciar Projetos reencontra o diálogo aberto.
+  const location = useLocation();
+  const [gerenciarProjetosOpen, setGerenciarProjetosOpen] = useState(
+    () => lerAbrir(location.state) === 'gerenciar_projetos',
+  );
+  // O pedido de abrir vale uma vez: sem limpar, recarregar a página reabriria o diálogo.
+  useEffect(() => {
+    if (lerAbrir(location.state)) navigate(location.pathname + location.search, { replace: true, state: null });
+  }, [location, navigate]);
+
+  /** Invalida o cache SWR desta sprint + o cache de métricas globais.
+   * Chamar SEMPRE que um card é criado/editado/movido/excluído (local ou
+   * via WebSocket). Evita que a próxima visita à página mostre dados velhos. */
+  const invalidateCardCaches = useCallback(() => {
+    if (sprintId) invalidateCache(`sprint-bundle:${sprintId}`);
+    // Constante compartilhada, não string solta: a chave é versionada e
+    // repetir o literal aqui já fez a invalidação divergir da gravação.
+    invalidateCache(METRICS_BUNDLE_CACHE_KEY);
+  }, [sprintId]);
+
+  /**
+   * Cards que ESTA tela acabou de atualizar sozinha.
+   *
+   * O eco do WebSocket chega logo depois de qualquer mutação — inclusive das
+   * que a própria página já aplicou no estado local. Recarregar o pacote
+   * inteiro nesse caso é trabalho jogado fora, e foi o que abriu espaço para o
+   * card finalizado voltar a aparecer como "em desenvolvimento".
+   *
+   * O CRITÉRIO É "EU JÁ APLIQUEI", e não "fui eu que fiz". A diferença importa:
+   * o `QuickCreateCardModal` desta tela é montado sem `onSuccess`, então um
+   * card criado por ele NÃO passa pelo estado local — e depende justamente
+   * deste recarregamento para aparecer. Um anti-eco por autor faria esse card
+   * sumir até um F5.
+   *
+   * A marca expira: se o evento não chegar (rede caiu, sprint saiu de
+   * andamento), a entrada velha não pode calar um recarregamento legítimo mais
+   * tarde.
+   */
+  const aplicadosLocalmenteRef = useRef<Map<string, number>>(new Map());
+  const marcarAplicadoLocalmente = useCallback((cardId: string | number) => {
+    aplicadosLocalmenteRef.current.set(String(cardId), Date.now());
+  }, []);
+  const jaApliqueiEsteCard = useCallback((cardId: number | null) => {
+    if (cardId === null) return false;
+    const chave = String(cardId);
+    const quando = aplicadosLocalmenteRef.current.get(chave);
+    if (quando === undefined) return false;
+
+    // NÃO CONSOME A MARCA. Escrevi assim primeiro, achando que um eco bastava:
+    // uma movimentação dispara DOIS avisos (o hook chama este handler pelo
+    // `card_moved` e de novo pelo `kanban_changed`), então o segundo não
+    // encontraria a marca e recarregaria assim mesmo — anti-eco nenhum. A marca
+    // vale pela janela toda e some pela validade.
+    if (Date.now() - quando >= VALIDADE_DA_MARCA_MS) {
+      aplicadosLocalmenteRef.current.delete(chave);
+      return false;
+    }
+    return true;
+  }, []);
+
+  // Real-time: outros usuários movendo cards aparecem aqui sem F5.
+  // Backend só dispara broadcast se a sprint estiver em andamento.
+  const handleCardMovedRealtime = useCallback(
+    (evt: { card_id: number; new_status: string; actor_user_id: number | null }) => {
+      // Anti-eco: se foi o próprio usuário que moveu, já atualizou via PATCH
+      if (user?.id !== undefined && String(evt.actor_user_id) === String(user.id)) return;
+      setCards((prev) =>
+        prev.map((c) =>
+          String(c.id) === String(evt.card_id) ? { ...c, status: evt.new_status as CardType['status'] } : c
+        )
+      );
+      // Outro usuário moveu → cache local fica defasado.
+      invalidateCardCaches();
+    },
+    [user?.id, invalidateCardCaches]
+  );
+
+  /**
+   * CARD CRIADO OU APAGADO POR QUALQUER UM APARECE SEM F5.
+   *
+   * Mesma lacuna que a pagina do projeto tinha: o backend ja transmitia
+   * `kanban_changed` na criacao do card e o hook ja expunha `onKanbanChanged`
+   * (a documentacao dele diz "criacao/exclusao de card"), mas esta tela so
+   * registrava `onCardMoved`. Movimentacao chegava; criacao passava batido.
+   *
+   * Recarrega o BUNDLE com `force`, e nao so a lista de cards: um card novo
+   * pode vir junto de um projeto novo, e o quadro daqui e montado por projeto.
+   * `invalidateCardCaches` antes porque o bundle passa pelo cache local.
+   *
+   * DEBOUNCE porque um unico movimento dispara DOIS eventos (`card_moved` e
+   * `kanban_changed`), e uma criacao em lote dispararia um por card.
+   */
+  const refetchAgendadoRef = useRef<number | null>(null);
+  const handleKanbanChangedRealtime = useCallback((evt: KanbanChangedEvent) => {
+    // ECO DE MUDANÇA QUE ESTA TELA JÁ APLICOU: nada a fazer. As duas condições
+    // são necessárias — ver a explicação em `aplicadosLocalmenteRef`.
+    const souEu = user?.id !== undefined && String(evt.actor_user_id) === String(user.id);
+    if (souEu && jaApliqueiEsteCard(evt.card_id)) return;
+
+    if (refetchAgendadoRef.current !== null) {
+      window.clearTimeout(refetchAgendadoRef.current);
+    }
+    refetchAgendadoRef.current = window.setTimeout(() => {
+      refetchAgendadoRef.current = null;
+      invalidateCardCaches();
+      void loadDataRef.current?.({ force: true });
+    }, 400);
+  }, [invalidateCardCaches, jaApliqueiEsteCard, user?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (refetchAgendadoRef.current !== null) {
+        window.clearTimeout(refetchAgendadoRef.current);
+      }
+    };
+  }, []);
+
+  useSprintKanbanWebSocket({
+    sprintId: sprint?.id ?? sprintId ?? null,
+    enabled: !!(sprint?.id ?? sprintId),
+    onCardMoved: handleCardMovedRealtime,
+    onKanbanChanged: handleKanbanChangedRealtime,
+  });
+
+  // `loadData` e declarada mais abaixo neste componente. A ref quebra a
+  // dependencia de ORDEM: o handler do WebSocket e criado aqui em cima e so
+  // dispara depois da montagem, quando a ref ja aponta para a funcao.
+  const loadDataRef = useRef<((options?: { force?: boolean }) => Promise<void>) | null>(null);
+
+  const [searchParams] = useSearchParams();
   const [projectKanbanStagesByProjectId, setProjectKanbanStagesByProjectId] = useState<
     Record<string, ProjectStageConfig[]>
   >({});
@@ -196,6 +414,38 @@ export default function SprintDetails() {
   // Filter state for projects
   const [projectStatusFilter, setProjectStatusFilter] = useState<string>('');
   const [projectDeveloperFilter, setProjectDeveloperFilter] = useState<string>('');
+  // "Meus Cards" (Atalhos Rápidos) aparece aceso/pressionado enquanto o
+  // filtro de responsável estiver no próprio usuário logado.
+  const meusCardsAtivo = !!user?.id && projectDeveloperFilter === String(user.id);
+  // "Por status" (RF10): um único kanban com uma coluna por status, com os cards
+  // de todos os projetos juntos. Vale para a visão geral da sprint e para o "Meus Cards" (que
+  // é só o filtro de responsável ligado no próprio usuário). NÃO é salvo: a tela sempre abre
+  // na visão por projeto.
+  const [meusCardsPorStatus, setMeusCardsPorStatus] = useState(false);
+  // Arrasto na visão "Por status": o card em voo e o fluxo que pede algo antes de mover
+  // (motivo de pendência/inviabilização, confirmação de conclusão).
+  const [cardArrastado, setCardArrastado] = useState<CardType | null>(null);
+  const [fluxoDoArrasto, setFluxoDoArrasto] = useState<
+    { tipo: 'pendencia' | 'inviabilizar' | 'concluir'; card: CardType } | null
+  >(null);
+  const sensoresPorStatus = useSensors(
+    // 4px separa o CLIQUE (abrir o card) do começo do arrasto; abaixo disso não é um gesto de mover.
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+  );
+
+  // Deep-link `?dev=<id>` (Dashboard → "Meus Cards") — pré-filtra por responsável.
+  useEffect(() => {
+    const devParam = searchParams.get('dev');
+    if (devParam) {
+      setProjectDeveloperFilter(devParam);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
+
+  // Etapas iniciais do projeto novo (quem gerencia projetos escolhe; sem escolha, valem as padrão).
+  const [etapasGlobais, setEtapasGlobais] = useState<KanbanStage[]>([]);
+  const [etapasEscolhidas, setEtapasEscolhidas] = useState<string[]>([]);
+  const [carregandoEtapas, setCarregandoEtapas] = useState(false);
 
   // Project dialog state
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
@@ -217,9 +467,18 @@ export default function SprintDetails() {
   const [logsModalOpen, setLogsModalOpen] = useState(false);
   const [logsRefreshTrigger, setLogsRefreshTrigger] = useState(0);
   const [editingCard, setEditingCard] = useState<CardType | null>(null);
+  // Card que já saiu desta sprint: abre só para leitura, como saiu (RF9).
+  const [retrato, setRetrato] = useState<CardType | null>(null);
   const [cardFormLoading, setCardFormLoading] = useState(false);
   const [cardFormError, setCardFormError] = useState('');
   const [dueDateRequestOpen, setDueDateRequestOpen] = useState(false);
+  const [dueDateRequestCampo, setDueDateRequestCampo] = useState<string>('data_fim');
+  // Reabertura é o espelho invertido do pedido de data: só existe para card
+  // FECHADO, então mora ao lado dele mas nunca aparece junto.
+  const [reopenRequestOpen, setReopenRequestOpen] = useState(false);
+  // Guarda o CARD INTEIRO, não o id: o modal de reabertura trabalha sobre um
+  // card só e recebe o objeto pronto, então abre sem nenhuma requisição.
+  const [reopenCard, setReopenCard] = useState<CardType | null>(null);
   const [selectedProjectForCard, setSelectedProjectForCard] = useState<string | null>(null);
   const [cardFormData, setCardFormData] = useState({
     nome: '',
@@ -227,145 +486,70 @@ export default function SprintDetails() {
     script_url: '',
     area: '',
     tipo: 'feature',
-    prioridade: 'media',
+    // Sem padrão: 'media' é opção ANTIGA e o card novo escolhe uma das atuais.
+    prioridade: '',
     status: 'a_desenvolver',
     responsavel: '',
     data_inicio: '',
     data_fim: '',
+    // Checkbox "Gerar formulário de feedback": opcional e DESMARCADA por
+    // padrão. Precisa existir nas duas telas que criam card — senão o campo
+    // sumiria dependendo de onde a pessoa clicou em "Novo Card".
+    gerar_formulario_feedback: false,
+    ...CAMPOS_NOVOS_VAZIOS,
   });
+  // Erros por campo devolvidos pelo backend nos campos novos do RF1.
+  const [errosCamposNovos, setErrosCamposNovos] = useState<Record<string, string>>({});
   const [cardLinks, setCardLinks] = useState<CardLink[]>([]);
   const [newLinkUrl, setNewLinkUrl] = useState('');
   const [newLinkLabel, setNewLinkLabel] = useState('');
+  // Formulário de link recolhido por padrão: só aparece ao clicar em "Adicionar link".
+  const [showLinkForm, setShowLinkForm] = useState(false);
+  const [editingLinkIdx, setEditingLinkIdx] = useState<number | null>(null);
+  // Link do Script: com valor vira link + editar/remover; ao editar, volta ao input.
+  const [editingScript, setEditingScript] = useState(false);
 
-  const handleAddCardLink = () => {
-    if (!newLinkUrl.trim()) return;
-    setCardLinks((prev) => [...prev, { url: newLinkUrl.trim(), label: newLinkLabel.trim() }]);
+  const openAddLink = () => {
+    setEditingLinkIdx(null);
+    setNewLinkUrl('');
+    setNewLinkLabel('');
+    setShowLinkForm(true);
+  };
+  const openEditLink = (idx: number) => {
+    const link = cardLinks[idx];
+    if (!link) return;
+    setEditingLinkIdx(idx);
+    setNewLinkUrl(link.url);
+    setNewLinkLabel(link.label);
+    setShowLinkForm(true);
+  };
+  const cancelLinkForm = () => {
+    setShowLinkForm(false);
+    setEditingLinkIdx(null);
     setNewLinkUrl('');
     setNewLinkLabel('');
   };
+  // Enter salva: adiciona (ou atualiza, se editando) sem precisar clicar em botão.
+  const submitCardLink = () => {
+    const url = newLinkUrl.trim();
+    if (!url) return;
+    const label = newLinkLabel.trim();
+    const wasEditing = editingLinkIdx !== null;
+    setCardLinks((prev) =>
+      wasEditing
+        ? prev.map((l, i) => (i === editingLinkIdx ? { url, label } : l))
+        : [...prev, { url, label }],
+    );
+    setNewLinkUrl('');
+    setNewLinkLabel('');
+    setEditingLinkIdx(null);
+    // Edição pontual → fecha o form. Adição → mantém aberto para incluir outro.
+    if (wasEditing) setShowLinkForm(false);
+  };
   const handleRemoveCardLink = (idx: number) => {
     setCardLinks((prev) => prev.filter((_, i) => i !== idx));
+    if (editingLinkIdx === idx) cancelLinkForm();
   };
-
-  // Estado para o calculador de tempo
-  const [showTimeEstimator, setShowTimeEstimator] = useState(false);
-  const [selectedTimeItems, setSelectedTimeItems] = useState<Set<string>>(new Set());
-  const [selectedDevelopment, setSelectedDevelopment] = useState<string | null>(null); // Apenas uma opção de desenvolvimento
-  const [timeEstimates, setTimeEstimates] = useState<Array<{ id: string; label: string; hours: number; isDevelopment?: boolean }>>([
-    { id: 'ler_script', label: 'Ler Script E Conferir Informações Do Video', hours: 1 },
-    { id: 'solicitar_usuario', label: 'Solicitar Criação De Usuário / Vm', hours: 1 },
-    { id: 'testes_iniciais', label: 'Testes Iniciais Na Maquina', hours: 3 },
-    { id: 'configurar_projeto', label: 'Configurar Projeto Na Vm', hours: 1 },
-    { id: 'desenvolvimento_basico', label: 'Desenvolvimento Básico', hours: 8, isDevelopment: true },
-    { id: 'desenvolvimento_medio', label: 'Desenvolvimento Médio', hours: 24, isDevelopment: true },
-    { id: 'desenvolvimento_dificil', label: 'Desenvolvimento Difícil', hours: 40, isDevelopment: true },
-  ]);
-  const [customTimeItems, setCustomTimeItems] = useState<Array<{ id: string; label: string; hours: number }>>([]);
-  const [customTimeLabel, setCustomTimeLabel] = useState('');
-  const [customTimeHours, setCustomTimeHours] = useState('');
-  const [editingTimeItemId, setEditingTimeItemId] = useState<string | null>(null);
-  const [editTimeValue, setEditTimeValue] = useState('');
-
-  // Calcular tempo total
-  const calculateTotalTime = () => {
-    let total = 0;
-    selectedTimeItems.forEach((itemId) => {
-      const item = timeEstimates.find((t) => t.id === itemId);
-      if (item) {
-        total += item.hours;
-      } else {
-        const customItem = customTimeItems.find((c) => c.id === itemId);
-        if (customItem) {
-          total += customItem.hours;
-        }
-      }
-    });
-    // Adicionar desenvolvimento selecionado
-    if (selectedDevelopment) {
-      const devItem = timeEstimates.find((t) => t.id === selectedDevelopment);
-      if (devItem) {
-        total += devItem.hours;
-      }
-    }
-    return total;
-  };
-
-  const toggleTimeItem = (itemId: string) => {
-    const item = timeEstimates.find((t) => t.id === itemId);
-    
-    // Se for uma opção de desenvolvimento, garantir que apenas uma seja selecionada
-    if (item?.isDevelopment) {
-      if (selectedDevelopment === itemId) {
-        setSelectedDevelopment(null);
-      } else {
-        setSelectedDevelopment(itemId);
-      }
-      return;
-    }
-
-    // Para outras opções, permitir múltipla seleção
-    const newSet = new Set(selectedTimeItems);
-    if (newSet.has(itemId)) {
-      newSet.delete(itemId);
-    } else {
-      newSet.add(itemId);
-    }
-    setSelectedTimeItems(newSet);
-  };
-
-  const startEditingTime = (itemId: string, currentHours: number) => {
-    setEditingTimeItemId(itemId);
-    setEditTimeValue(currentHours.toString());
-  };
-
-  const saveEditedTime = (itemId: string) => {
-    if (editTimeValue) {
-      const hoursNum = parseInt(editTimeValue);
-      if (hoursNum > 0) {
-        const item = timeEstimates.find((t) => t.id === itemId);
-        if (item) {
-          setTimeEstimates(timeEstimates.map((i) =>
-            i.id === itemId ? { ...i, hours: hoursNum } : i
-          ));
-        } else {
-          setCustomTimeItems(customTimeItems.map((i) =>
-            i.id === itemId ? { ...i, hours: hoursNum } : i
-          ));
-        }
-        setEditingTimeItemId(null);
-        setEditTimeValue('');
-      }
-    }
-  };
-
-  const cancelEditingTime = () => {
-    setEditingTimeItemId(null);
-    setEditTimeValue('');
-  };
-
-  const addCustomTime = () => {
-    if (customTimeLabel && customTimeHours) {
-      const hoursNum = parseInt(customTimeHours);
-      if (hoursNum > 0) {
-        const customId = `custom_${Date.now()}`;
-        const newCustomItem = { id: customId, label: customTimeLabel, hours: hoursNum };
-        setCustomTimeItems([...customTimeItems, newCustomItem]);
-        const newSet = new Set(selectedTimeItems);
-        newSet.add(customId);
-        setSelectedTimeItems(newSet);
-        setCustomTimeLabel('');
-        setCustomTimeHours('');
-      }
-    }
-  };
-
-  const removeCustomTime = (itemId: string) => {
-    setCustomTimeItems(customTimeItems.filter((item) => item.id !== itemId));
-    const newSet = new Set(selectedTimeItems);
-    newSet.delete(itemId);
-    setSelectedTimeItems(newSet);
-  };
-
 
   // Sprint dialog state
   const [sprintDialogOpen, setSprintDialogOpen] = useState(false);
@@ -398,9 +582,21 @@ export default function SprintDetails() {
     fechamento_em: '',
   });
 
-  const canCreate = user?.role === 'supervisor' || user?.role === 'admin';
-  const canFinalizar = user?.role === 'supervisor' || user?.role === 'admin';
+  const canCreate = hasPermission(user, 'manage_sprints');
+  // Arquivar e desarquivar são as ações em massa do servidor (PRD RF9).
+  const podeArquivarProjetos = hasPermission(user, 'bulk_project_actions');
+  // Aprovações (PRD RF9): o botão aparece para quem avalia alguma fila, com o
+  // total pendente nas três.
+  const filasAvaliadas = filasQueAvalia(user);
+  const podeAprovar = Object.values(filasAvaliadas).some(Boolean);
+  const { pendencias } = usePendencias(podeAprovar);
+  const totalPendente =
+    pendencias.demandas.length + pendencias.processos.length + pendencias.datas.length + pendencias.reaberturas.length;
+  const canFinalizar = hasPermission(user, 'finalize_sprints');
+  const canCompartilhar = hasPermission(user, 'manage_setor_sharing');
   const canCreateCard = true;
+
+  const [compartilharOpen, setCompartilharOpen] = useState(false);
 
   useEffect(() => {
     if (sprintId) {
@@ -447,73 +643,103 @@ export default function SprintDetails() {
     }
   }, [showPriorityColorsOnCards]);
 
-  const loadData = async () => {
-    if (!sprintId) return;
-    setLoading(true);
-    try {
-      const [sprintData, sprintProjects, usersData] = await Promise.all([
-        sprintService.getById(sprintId),
-        projectService.getBySprint(sprintId),
-        userService.getAll(),
-      ]);
+  /** Aplica um SprintBundle ao estado. Compartilhado entre carga inicial,
+   * revalidação SWR e reloads forçados. */
+  const applySprintBundle = (bundle: SprintBundle) => {
+    setSprint(bundle.sprint);
+    setProjects(bundle.projects);
+    setCards(bundle.cards);
 
-      setSprint(sprintData);
-      setProjects(sprintProjects);
-      setUsers(usersData);
-
-      // Buscar cards apenas dos projetos da sprint (evita carregar o sistema inteiro)
-      const cardsPerProject = await Promise.all(
-        sprintProjects.map((p) => cardService.getByProject(String(p.id)).catch(() => [])),
-      );
-      const cardsData = cardsPerProject.flat();
-      setCards(cardsData);
-
-      // Carregar configurações de Kanban por projeto (para respeitar etapas configuradas)
-      try {
-        const configs = await Promise.all(
-          sprintProjects.map(async (p) => {
-            try {
-              const cfg = await projectService.getKanbanConfig(p.id);
-              const apiStages = cfg?.stages;
-              if (Array.isArray(apiStages) && apiStages.length) {
-                const normalized: ProjectStageConfig[] = apiStages.map((s: any) => ({
-                  id: s.key,
-                  label: s.label,
-                  is_terminal: !!s.is_terminal,
-                  requires_required_data: !!s.requires_required_data,
-                }));
-                return { projectId: p.id, stages: normalized };
-              }
-            } catch (e) {
-              // fallback individual
-            }
-            return { projectId: p.id, stages: DEFAULT_SPRINT_STAGE_CONFIGS };
-          }),
-        );
-
-        const map: Record<string, ProjectStageConfig[]> = {};
-        configs.forEach((c) => {
-          map[String(c.projectId)] = c.stages;
-        });
-        setProjectKanbanStagesByProjectId(map);
-      } catch (e) {
-        setProjectKanbanStagesByProjectId({});
+    // Normaliza kanban_configs (record indexado por project_id) para o
+    // formato do estado local (ProjectStageConfig[]).
+    const map: Record<string, ProjectStageConfig[]> = {};
+    for (const project of bundle.projects) {
+      const pid = String(project.id);
+      const apiStages = bundle.kanban_configs?.[pid];
+      if (Array.isArray(apiStages) && apiStages.length) {
+        map[pid] = apiStages.map((s) => ({
+          id: s.key,
+          label: s.label,
+          is_terminal: !!s.is_terminal,
+          requires_required_data: !!s.requires_required_data,
+        }));
+      } else {
+        map[pid] = DEFAULT_SPRINT_STAGE_CONFIGS;
       }
-
-      // Initialize sprint form data if editing
-      setSprintFormData({
-        nome: sprintData.nome,
-        data_inicio: fechamentoIsoToDatetimeLocal(sprintData.data_inicio),
-        fechamento_em: fechamentoIsoToDatetimeLocal(sprintData.fechamento_em),
-      });
-
-    } catch (error) {
-      console.error('Erro ao carregar dados da sprint:', error);
-      setSprint(null);
-    } finally {
-      setLoading(false);
     }
+    setProjectKanbanStagesByProjectId(map);
+
+    setSprintFormData({
+      nome: bundle.sprint.nome,
+      data_inicio: fechamentoIsoToDatetimeLocal(bundle.sprint.data_inicio),
+      fechamento_em: fechamentoIsoToDatetimeLocal(bundle.sprint.fechamento_em),
+    });
   };
+
+  const loadData = async (options?: { force?: boolean }) => {
+    if (!sprintId) return;
+
+    const cacheKey = `sprint-bundle:${sprintId}`;
+    const TTL_MS = 60_000; // 60s SWR
+
+    // Após mutações (criar/editar/excluir card), `force: true` garante que
+    // ignoramos o cache e re-buscamos do server.
+    if (options?.force) {
+      invalidateCache(cacheKey);
+    }
+
+    // SWR: usa cache (mesmo stale) se houver, e revalida em background.
+    // `users` não vem no bundle — vai paralelo, também cacheado.
+    // `force` significa "acabei de mudar algo": aí o pedido precisa furar
+    // TAMBÉM o cache do navegador, senão volta o pacote de antes da mudança.
+    const fetchBundle = () => sprintService.getBundle(sprintId, {
+      semCacheHttp: options?.force === true,
+    });
+    const { cached, fresh, revalidate } = cachedFetch<SprintBundle>(
+      cacheKey,
+      fetchBundle,
+      TTL_MS,
+    );
+
+    if (cached) {
+      applySprintBundle(cached);
+      setLoading(false);
+    } else if (!options?.force) {
+      // Recarga depois de uma mudança acontece por baixo da tela: trocar tudo
+      // por "Carregando" desmontaria o diálogo aberto.
+      setLoading(true);
+    }
+
+    // Users carregam em paralelo (não estão no bundle pra manter o endpoint
+    // focado; userService.getAll() é leve e o frontend tende a ter cache).
+    const usersPromise = userService
+      .getAll()
+      .then((u) => setUsers(u))
+      .catch(() => undefined);
+
+    const revalidatePromise = revalidate ?? (fresh ? Promise.resolve(cached!) : null);
+    if (revalidatePromise) {
+      revalidatePromise
+        .then((bundle) => applySprintBundle(bundle))
+        .catch((error) => {
+          console.error('Erro ao carregar bundle da sprint:', error);
+          // Uma recarga que falha mantém o que está na tela.
+          if (!cached && !options?.force) setSprint(null);
+        })
+        .finally(() => {
+          setLoading(false);
+        });
+    }
+
+    await usersPromise;
+  };
+
+  // Mantém a ref apontando para a versão mais recente de `loadData`. Roda a
+  // cada render de propósito: `loadData` é recriada a cada um, e uma ref presa
+  // à primeira versão fecharia sobre estado velho.
+  useEffect(() => {
+    loadDataRef.current = loadData;
+  });
 
   const getProjectsForSprint = (sprintId: string) => {
     return projects.filter((p) => {
@@ -533,211 +759,6 @@ export default function SprintDetails() {
     });
   };
 
-  // Debug: Verificar projetos da sprint
-  useEffect(() => {
-    if (sprint && projects.length > 0 && cards.length > 0) {
-      const certidoesProject = projects.find(p => 
-        (p.nome.toLowerCase().includes('certidões') || p.nome.toLowerCase().includes('certidoes')) &&
-        String(p.sprint || '') === String(sprint.id || '')
-      );
-      const portalbwaProject = projects.find(p => 
-        p.nome.toLowerCase().includes('portalbwa') &&
-        String(p.sprint || '') === String(sprint.id || '')
-      );
-      
-      if (certidoesProject) {
-        const projectCards = getCardsForProject(certidoesProject.id);
-        const filteredCards = getFilteredAndSortedCards(projectCards);
-        const cardsByStatus = projectCards.reduce((acc, card) => {
-          acc[card.status] = (acc[card.status] || 0) + 1;
-          return acc;
-        }, {} as Record<string, number>);
-        const filteredCardsByStatus = filteredCards.reduce((acc, card) => {
-          acc[card.status] = (acc[card.status] || 0) + 1;
-          return acc;
-        }, {} as Record<string, number>);
-        
-        // Identificar quais cards foram filtrados
-        const hiddenCards = projectCards.filter(card => 
-          !filteredCards.some(fc => fc.id === card.id)
-        );
-        
-        // Verificar todos os cards para ver quais têm projeto 12
-        const cardsWithProject12 = cards.filter(c => {
-          const cardProjeto = String(c.projeto || '').trim();
-          const projectId = String(certidoesProject.id || '').trim();
-          return cardProjeto === projectId;
-        });
-        
-        // Verificar cards que podem ter projeto como número
-        const cardsWithProject12Number = cards.filter(c => {
-          return Number(c.projeto) === Number(certidoesProject.id);
-        });
-        
-        console.log('Projeto Certidões - Debug Completo:', {
-          projectId: certidoesProject.id,
-          projectIdType: typeof certidoesProject.id,
-          projectName: certidoesProject.nome,
-          sprintId: certidoesProject.sprint,
-          sprintIdType: typeof certidoesProject.sprint,
-          currentSprintId: sprint.id,
-          currentSprintIdType: typeof sprint.id,
-          allCards: cards.length,
-          projectCards: projectCards.length,
-          cardsWithProject12: cardsWithProject12.length,
-          cardsWithProject12Number: cardsWithProject12Number.length,
-          filteredCards: filteredCards.length,
-          hiddenCards: hiddenCards.length,
-          cardsByStatus: cardsByStatus,
-          filteredCardsByStatus: filteredCardsByStatus,
-          activeFilters: {
-            cardSearchQuery: cardSearchQuery,
-            projectStatusFilter: projectStatusFilter,
-            projectDeveloperFilter: projectDeveloperFilter
-          },
-          // Mostrar todos os cards e seus projetos para debug
-          allCardsWithProjects: cards.map(c => ({
-            id: c.id,
-            nome: c.nome,
-            projeto: c.projeto,
-            projetoType: typeof c.projeto,
-            projetoString: String(c.projeto || ''),
-            matchesProject12: String(c.projeto || '').trim() === String(certidoesProject.id || '').trim(),
-            matchesProject12Number: Number(c.projeto) === Number(certidoesProject.id)
-          })),
-          hiddenCardsDetails: hiddenCards.map(c => ({ 
-            id: c.id, 
-            nome: c.nome, 
-            status: c.status,
-            projeto: c.projeto,
-            responsavel: c.responsavel,
-            responsavel_name: c.responsavel_name,
-            area_display: c.area_display,
-            tipo_display: c.tipo_display,
-            descricao: c.descricao?.substring(0, 50)
-          })),
-          allCardsList: projectCards.map(c => ({ 
-            id: c.id, 
-            nome: c.nome, 
-            status: c.status,
-            projeto: c.projeto,
-            projetoType: typeof c.projeto,
-            isFiltered: filteredCards.some(fc => fc.id === c.id)
-          }))
-        });
-      }
-      
-      if (portalbwaProject) {
-        const projectCards = getCardsForProject(portalbwaProject.id);
-        const filteredCards = getFilteredAndSortedCards(projectCards);
-        const cardsByStatus = projectCards.reduce((acc, card) => {
-          acc[card.status] = (acc[card.status] || 0) + 1;
-          return acc;
-        }, {} as Record<string, number>);
-        const filteredCardsByStatus = filteredCards.reduce((acc, card) => {
-          acc[card.status] = (acc[card.status] || 0) + 1;
-          return acc;
-        }, {} as Record<string, number>);
-        
-        // Identificar quais cards foram filtrados
-        const hiddenCards = projectCards.filter(card => 
-          !filteredCards.some(fc => fc.id === card.id)
-        );
-        
-        // Verificar todos os cards para ver quais têm projeto 13
-        const cardsWithProject13 = cards.filter(c => {
-          const cardProjeto = String(c.projeto || '').trim();
-          const projectId = String(portalbwaProject.id || '').trim();
-          return cardProjeto === projectId;
-        });
-        
-        // Verificar cards que podem ter projeto como número
-        const cardsWithProject13Number = cards.filter(c => {
-          return Number(c.projeto) === Number(portalbwaProject.id);
-        });
-        
-        console.log('Projeto PortalBWA - Debug Completo:', {
-          projectId: portalbwaProject.id,
-          projectIdType: typeof portalbwaProject.id,
-          projectName: portalbwaProject.nome,
-          allCards: cards.length,
-          projectCards: projectCards.length,
-          cardsWithProject13: cardsWithProject13.length,
-          cardsWithProject13Number: cardsWithProject13Number.length,
-          filteredCards: filteredCards.length,
-          hiddenCards: hiddenCards.length,
-          cardsByStatus: cardsByStatus,
-          filteredCardsByStatus: filteredCardsByStatus,
-          activeFilters: {
-            cardSearchQuery: cardSearchQuery,
-            projectStatusFilter: projectStatusFilter,
-            projectDeveloperFilter: projectDeveloperFilter
-          },
-          // Mostrar todos os cards e seus projetos para debug
-          allCardsWithProjects: cards.map(c => ({
-            id: c.id,
-            nome: c.nome,
-            projeto: c.projeto,
-            projetoType: typeof c.projeto,
-            projetoString: String(c.projeto || ''),
-            matchesProject13: String(c.projeto || '').trim() === String(portalbwaProject.id || '').trim(),
-            matchesProject13Number: Number(c.projeto) === Number(portalbwaProject.id)
-          })),
-          hiddenCardsDetails: hiddenCards.map(c => ({ 
-            id: c.id, 
-            nome: c.nome, 
-            status: c.status,
-            projeto: c.projeto,
-            responsavel: c.responsavel,
-            responsavel_name: c.responsavel_name,
-            area_display: c.area_display,
-            tipo_display: c.tipo_display,
-            descricao: c.descricao?.substring(0, 50)
-          })),
-          allCardsList: projectCards.map(c => ({ 
-            id: c.id, 
-            nome: c.nome, 
-            status: c.status,
-            projeto: c.projeto,
-            projetoType: typeof c.projeto,
-            isFiltered: filteredCards.some(fc => fc.id === c.id)
-          }))
-        });
-      }
-    }
-  }, [sprint, projects, cards, cardSearchQuery, projectStatusFilter, projectDeveloperFilter]);
-
-  // Atualizar data sugerida quando a estimativa de complexidade mudar
-  useEffect(() => {
-    if (cardFormData.status === 'em_desenvolvimento' && !cardFormData.data_fim) {
-      // Calcular total de horas
-      let total = 0;
-      selectedTimeItems.forEach((itemId) => {
-        const item = timeEstimates.find((t) => t.id === itemId);
-        if (item) {
-          total += item.hours;
-        } else {
-          const customItem = customTimeItems.find((c) => c.id === itemId);
-          if (customItem) {
-            total += customItem.hours;
-          }
-        }
-      });
-      if (selectedDevelopment) {
-        const devItem = timeEstimates.find((t) => t.id === selectedDevelopment);
-        if (devItem) {
-          total += devItem.hours;
-        }
-      }
-      
-      if (total > 0) {
-        const suggestedDate = calculateSuggestedEndDate(total);
-        if (suggestedDate) {
-          setCardFormData(prev => ({ ...prev, data_fim: suggestedDate }));
-        }
-      }
-    }
-  }, [selectedTimeItems, selectedDevelopment, customTimeItems, cardFormData.status, timeEstimates]);
 
   // Card filter and sort functions
   const getFilteredAndSortedCards = (projectCards: CardType[]) => {
@@ -786,7 +807,13 @@ export default function SprintDetails() {
           comparison = (a.responsavel_name || '').localeCompare(b.responsavel_name || '');
           break;
         case 'prioridade':
-          const priorityOrder = { 'absoluta': 4, 'alta': 3, 'media': 2, 'baixa': 1 };
+          // Cada prioridade nova fica no mesmo degrau da antiga equivalente (RF8).
+          const priorityOrder = {
+            'urgente': 4, 'absoluta': 4,
+            'prioridade_bwa': 3, 'alta': 3,
+            'melhoria_com_ganho': 2, 'media': 2,
+            'demais_pedidos': 1, 'baixa': 1,
+          };
           comparison = (priorityOrder[a.prioridade as keyof typeof priorityOrder] || 0) - 
                       (priorityOrder[b.prioridade as keyof typeof priorityOrder] || 0);
           break;
@@ -828,7 +855,7 @@ export default function SprintDetails() {
   };
 
   // Project handlers
-  const openCreateProjectDialog = () => {
+  const openCreateProjectDialog = async () => {
     if (sprint && isSprintFinished(sprint)) {
       setAlertMessage('Não é possível criar projetos em sprints finalizadas.');
       setAlertDialogOpen(true);
@@ -841,6 +868,25 @@ export default function SprintDetails() {
     });
     setProjectFormError('');
     setProjectDialogOpen(true);
+
+    // Escolha das etapas iniciais: só para quem gerencia projetos. Falhar ao carregar não
+    // impede criar o projeto, que nasce com as etapas padrão.
+    if (hasPermission(user, 'manage_projects')) {
+      setCarregandoEtapas(true);
+      try {
+        const globais = await kanbanStageService.getAll();
+        setEtapasGlobais(globais);
+        setEtapasEscolhidas(ETAPAS_PADRAO.filter((k) => globais.some((s) => s.key === k)));
+      } catch {
+        setEtapasGlobais([]);
+        setEtapasEscolhidas([]);
+      } finally {
+        setCarregandoEtapas(false);
+      }
+    } else {
+      setEtapasGlobais([]);
+      setEtapasEscolhidas([]);
+    }
   };
 
   const openEditProjectDialog = (e: React.MouseEvent, project: Project) => {
@@ -881,13 +927,28 @@ export default function SprintDetails() {
       if (editingProject) {
         await projectService.update(editingProject.id, projectFormData);
       } else {
-        await projectService.create({
+        const criado = await projectService.create({
           ...projectFormData,
           sprint: sprintId!,
         });
+        // Só aplica a diferença se a pessoa mexeu: sem escolha, ou com a escolha igual à padrão,
+        // o projeto fica como nasceu. O projeto recém-criado está vazio, então remover é seguro.
+        if (hasPermission(user, 'manage_projects') && etapasEscolhidas.length > 0 && criado?.id) {
+          const { remover, adicionar, ordem } = diferencaDeEtapas(etapasEscolhidas, etapasGlobais);
+          if (remover.length > 0 || adicionar.length > 0) {
+            try {
+              await Promise.all(remover.map((k) => projectService.removeKanbanStage(criado.id, k).catch(() => null)));
+              await Promise.all(adicionar.map((k) => projectService.addKanbanStage(criado.id, k).catch(() => null)));
+              await projectService.updateKanbanConfigReorder(criado.id, ordem);
+            } catch {
+              setAlertMessage('O projeto foi criado, mas não foi possível aplicar as etapas escolhidas. Ajuste em Configurações do projeto.');
+              setAlertDialogOpen(true);
+            }
+          }
+        }
       }
       setProjectDialogOpen(false);
-      loadData();
+      void loadData({ force: true });
     } catch (err: any) {
       const errorData = err.response?.data;
       let errorMessage = 'Erro ao salvar projeto';
@@ -931,7 +992,7 @@ export default function SprintDetails() {
       await projectService.delete(projectToDelete.id);
       setDeleteProjectDialogOpen(false);
       setProjectToDelete(null);
-      loadData();
+      void loadData({ force: true });
     } catch (error) {
       console.error('Erro ao excluir projeto:', error);
     } finally {
@@ -973,35 +1034,21 @@ export default function SprintDetails() {
       script_url: '',
       area: '',
       tipo: 'feature',
-      prioridade: 'media',
+      prioridade: '',
       status: initialStatus,
       responsavel: '',
       data_inicio: '',
       data_fim: '',
+      gerar_formulario_feedback: false,
+      ...CAMPOS_NOVOS_VAZIOS,
     });
+    setErrosCamposNovos({});
     setCardLinks([]);
     setNewLinkUrl('');
     setNewLinkLabel('');
-    // Limpar estimativas ao abrir dialog de criação
-    setSelectedTimeItems(new Set());
-    setSelectedDevelopment(null);
-    setCustomTimeItems([]);
-    setCustomTimeLabel('');
-    setCustomTimeHours('');
-    setTimeEstimates([]);
-    setShowTimeEstimator(false);
-    setEditingTimeItemId(null);
-    setEditTimeValue('');
-    // Resetar tempos para valores padrão
-    setTimeEstimates([
-      { id: 'ler_script', label: 'Ler Script E Conferir Informações Do Video', hours: 1 },
-      { id: 'solicitar_usuario', label: 'Solicitar Criação De Usuário / Vm', hours: 1 },
-      { id: 'testes_iniciais', label: 'Testes Iniciais Na Maquina', hours: 3 },
-      { id: 'configurar_projeto', label: 'Configurar Projeto Na Vm', hours: 1 },
-      { id: 'desenvolvimento_basico', label: 'Desenvolvimento Básico', hours: 8, isDevelopment: true },
-      { id: 'desenvolvimento_medio', label: 'Desenvolvimento Médio', hours: 24, isDevelopment: true },
-      { id: 'desenvolvimento_dificil', label: 'Desenvolvimento Difícil', hours: 40, isDevelopment: true },
-    ]);
+    setShowLinkForm(false);
+    setEditingLinkIdx(null);
+    setEditingScript(false);
     setCardFormError('');
     setCardDialogOpen(true);
   };
@@ -1012,6 +1059,12 @@ export default function SprintDetails() {
     options?: { skipUrlSync?: boolean },
   ) => {
     e?.stopPropagation();
+
+    // O formulário buscaria o card de hoje e deixaria editá-lo daqui.
+    if (card.seguiu_para) {
+      setRetrato(card);
+      return;
+    }
 
     const sid = sprintId?.trim();
     if (editingCard?.id === card.id && cardDialogOpen) {
@@ -1031,106 +1084,75 @@ export default function SprintDetails() {
 
     const gen = ++openCardGenerationRef.current;
 
-    // Buscar o card completo do servidor para garantir que temos todos os dados atualizados
-    let fullCard = card;
+    const applyCardToEditDialog = (fullCard: CardType) => {
+      setEditingCard(fullCard);
+      setSelectedProjectForCard(fullCard.projeto);
+      setCardDialogOpen(true);
+      setLogsModalOpen(true);
+
+      let dataInicio =
+        fullCard.status === 'a_desenvolver' ? '' : fullCard.data_inicio || '';
+      if (fullCard.status === 'em_desenvolvimento' && !dataInicio) {
+        const now = new Date();
+        const year = now.getFullYear();
+        const month = String(now.getMonth() + 1).padStart(2, '0');
+        const day = String(now.getDate()).padStart(2, '0');
+        const hours = String(now.getHours()).padStart(2, '0');
+        const minutes = String(now.getMinutes()).padStart(2, '0');
+        dataInicio = `${year}-${month}-${day}T${hours}:${minutes}`;
+      }
+
+      setCardFormData({
+        nome: fullCard.nome,
+        descricao: fullCard.descricao || '',
+        script_url: fullCard.script_url || '',
+        area: fullCard.area || '',
+        tipo: fullCard.tipo || 'feature',
+        prioridade: fullCard.prioridade || '',
+        status: fullCard.status || 'a_desenvolver',
+        responsavel: fullCard.responsavel || '',
+        data_inicio: dataInicio,
+        data_fim: fullCard.data_fim || '',
+        gerar_formulario_feedback: !!fullCard.gerar_formulario_feedback,
+        solicitante_id: fullCard.solicitante_id || '',
+        contato_id: fullCard.contato_id || '',
+        contato_nome: fullCard.contato_nome || '',
+        contato_setor: fullCard.contato_setor || '',
+        data_inicio_prevista: fullCard.data_inicio_prevista || '',
+        data_fim_prevista: fullCard.data_fim_prevista || '',
+        prazo_solicitante: fullCard.prazo_solicitante || '',
+      });
+      setErrosCamposNovos({});
+      setCardLinks(fullCard.links ?? []);
+      setNewLinkUrl('');
+      setNewLinkLabel('');
+      setShowLinkForm(false);
+      setEditingLinkIdx(null);
+      setEditingScript(false);
+
+      setCardFormError('');
+    };
+
+    // Abre na hora com dados do Kanban; revalida em background.
+    applyCardToEditDialog(card);
+
     try {
-      fullCard = await cardService.getById(card.id);
+      const fullCard = await cardService.getById(card.id);
+      if (gen !== openCardGenerationRef.current) return;
+
+      if (
+        sid &&
+        projects.length > 0 &&
+        !projects.some((p) => String(p.id) === String(fullCard.projeto))
+      ) {
+        navigate(ROUTES.projetoCard(String(fullCard.projeto), String(fullCard.id)), { replace: true });
+        return;
+      }
+
+      applyCardToEditDialog(fullCard);
     } catch (error) {
       console.error('Erro ao carregar card completo:', error);
-      // Se falhar, usar o card do estado local
     }
-
-    if (gen !== openCardGenerationRef.current) return;
-
-    if (
-      sid &&
-      projects.length > 0 &&
-      !projects.some((p) => String(p.id) === String(fullCard.projeto))
-    ) {
-      navigate(ROUTES.projetoCard(String(fullCard.projeto), String(fullCard.id)), { replace: true });
-      return;
-    }
-
-    // Permitir abrir para visualização sempre
-    setEditingCard(fullCard);
-    setSelectedProjectForCard(fullCard.projeto);
-    setCardDialogOpen(true);
-    setLogsModalOpen(true); // Abrir modal de logs quando card for aberto
-    
-    // Se o card está em desenvolvimento e não tem data_inicio, preencher automaticamente
-    let dataInicio = fullCard.data_inicio || '';
-    if (fullCard.status === 'em_desenvolvimento' && !dataInicio) {
-      const now = new Date();
-      const year = now.getFullYear();
-      const month = String(now.getMonth() + 1).padStart(2, '0');
-      const day = String(now.getDate()).padStart(2, '0');
-      const hours = String(now.getHours()).padStart(2, '0');
-      const minutes = String(now.getMinutes()).padStart(2, '0');
-      dataInicio = `${year}-${month}-${day}T${hours}:${minutes}`;
-    }
-    
-    setCardFormData({
-      nome: fullCard.nome,
-      descricao: fullCard.descricao || '',
-      script_url: fullCard.script_url || '',
-      area: fullCard.area || 'backend',
-      tipo: fullCard.tipo || 'feature',
-      prioridade: fullCard.prioridade || 'media',
-      status: fullCard.status || 'a_desenvolver',
-      responsavel: fullCard.responsavel || '',
-      data_inicio: dataInicio,
-      data_fim: fullCard.data_fim || '',
-    });
-    setCardLinks(fullCard.links ?? []);
-    setNewLinkUrl('');
-    setNewLinkLabel('');
-    
-    // Debug: log dos dados carregados do servidor
-    console.log('[SprintDetails] Carregando card, dados de complexidade:', {
-      complexidade_selected_items: fullCard.complexidade_selected_items,
-      complexidade_selected_development: fullCard.complexidade_selected_development,
-      complexidade_custom_items: fullCard.complexidade_custom_items,
-    });
-    
-    // Carregar dados de estimativa de complexidade salvos
-    if (fullCard.complexidade_selected_items && fullCard.complexidade_selected_items.length > 0) {
-      setSelectedTimeItems(new Set(fullCard.complexidade_selected_items));
-    } else {
-      setSelectedTimeItems(new Set());
-    }
-    
-    setSelectedDevelopment(fullCard.complexidade_selected_development || null);
-    
-    if (fullCard.complexidade_custom_items && fullCard.complexidade_custom_items.length > 0) {
-      setCustomTimeItems(fullCard.complexidade_custom_items);
-    } else {
-      setCustomTimeItems([]);
-    }
-    
-    setCustomTimeLabel('');
-    setCustomTimeHours('');
-    setShowTimeEstimator(false);
-    setEditingTimeItemId(null);
-    setEditTimeValue('');
-    // Carregar complexidades baseadas na área do card
-    const cardArea = fullCard.area || '';
-    if (cardArea) {
-      const todos = getTodosByArea(cardArea);
-      if (todos.length > 0) {
-        setTimeEstimates(todos.map(todo => ({
-          id: todo.id,
-          label: todo.label,
-          hours: todo.hours,
-          isDevelopment: todo.id.includes('desenvolvimento')
-        })));
-      } else {
-        setTimeEstimates([]);
-      }
-    } else {
-      setTimeEstimates([]);
-    }
-    
-    setCardFormError('');
   };
 
   // Link direto: /sprint/:sprintId/card/:cardId
@@ -1249,29 +1271,52 @@ export default function SprintDetails() {
     if (oldDataFim !== newDataFim) {
       const oldDataFimStr = oldDataFim ? formatDateTime(oldDataFim) : 'Não definida';
       const newDataFimStr = newDataFim ? formatDateTime(newDataFim) : 'Não definida';
-      changes.push(`Data de entrega: "${oldDataFimStr}" → "${newDataFimStr}"`);
+      changes.push(`Prazo de entrega: "${oldDataFimStr}" → "${newDataFimStr}"`);
     }
     
     return changes;
   };
 
-  // Função para capitalizar a primeira letra
-  const capitalizeFirst = (str: string): string => {
-    return str.charAt(0).toUpperCase() + str.slice(1);
+  /**
+   * O card aberto pertence ao fluxo de monitoramento de feedbacks?
+   *
+   * Na prática isto é sempre falso NESTA tela — a sprint sistêmica não aparece
+   * na listagem, então não se chega aqui pelo caminho normal. Existe porque
+   * alguém pode abrir a URL da sprint direto, e nesse caso a checkbox precisa
+   * sumir pelo mesmo motivo do ProjectDetails: pedir feedback de um card que já
+   * É o acompanhamento do feedback não significa nada.
+   */
+  const cardEhDeMonitoramento = isProjetoMonitoramento(
+    projects.find((p) => String(p.id) === String(selectedProjectForCard || '')),
+  );
+
+  // RF1 (PRD dez/2026): quando os campos novos do card são obrigatórios. ESPELHA
+  // `projects/campos_novos.py`, que é quem faz valer: card NOVO exige sempre; card
+  // existente só numa etapa de trabalho (exige dados e não é terminal); projeto de
+  // sistema é isento. Aqui só se avisa antes — a recusa de verdade vem do backend.
+  const exigeCamposNovos = (status: string, criando: boolean): boolean => {
+    const projeto = projects.find((p) => p.id === selectedProjectForCard);
+    if (projeto?.is_system) return false;
+    if (criando) return true;
+    const etapas = (selectedProjectForCard
+      ? projectKanbanStagesByProjectId[selectedProjectForCard]
+      : undefined) ?? DEFAULT_SPRINT_STAGE_CONFIGS;
+    const etapa = etapas.find((s) => s.id === status);
+    return !!etapa?.requires_required_data && !etapa?.is_terminal;
   };
 
   // Validar se card tem todos os dados obrigatórios para etapas que exigem dados
   const validateCardRequiredData = (card: typeof cardFormData): { valid: boolean; missing: string[] } => {
-    const missing: string[] = [];
-    
-    if (!card.responsavel) {
-      missing.push('desenvolvedor atribuído');
-    }
-    if (!card.data_inicio) {
-      missing.push('data de início');
-    }
-    if (!card.data_fim) {
-      missing.push('data de entrega');
+    const missing: string[] = dadosBasicosFaltando(card, requiresRequiredData(card.status))
+      .map((campo) => NOME_DO_DADO[campo]);
+
+    // Campos novos do RF1. Valor ANTIGO (ex.: "Absoluta") conta como pendência.
+    if (exigeCamposNovos(card.status, !editingCard)) {
+      if (!ehOpcaoAtual(CARD_PRIORITIES_ATUAIS, card.prioridade)) missing.push('prioridade');
+      if (!ehOpcaoAtual(CARD_AREAS_ATUAIS, card.area)) missing.push('área');
+      if (!ehOpcaoAtual(CARD_TYPES_ATUAIS, card.tipo)) missing.push('tipo');
+      if (!card.solicitante_id) missing.push('solicitante');
+      if (!card.contato_id) missing.push('contato');
     }
     
     return {
@@ -1293,53 +1338,6 @@ export default function SprintDetails() {
     );
   };
 
-  // Calcular sugestão de data de entrega baseada na estimativa de complexidade
-  const calculateSuggestedEndDate = (hours: number): string => {
-    if (!hours || hours === 0) return '';
-    
-    const now = new Date();
-    
-    // Hora padrão de entrega: 18:00
-    const defaultHour = 18;
-    const defaultMinute = 0;
-    
-    // Considerar apenas dias úteis (segunda a sexta)
-    // Estimativa: 8 horas por dia útil
-    const diasUteis = Math.ceil(hours / 8);
-    let diasAdicionados = 0;
-    
-    // Começar a contar a partir de amanhã (hoje já começou)
-    let dataFinal = new Date(now);
-    dataFinal.setDate(dataFinal.getDate() + 1);
-    dataFinal.setHours(0, 0, 0, 0);
-    
-    // Avançar até o próximo dia útil se necessário
-    while (dataFinal.getDay() === 0 || dataFinal.getDay() === 6) {
-      dataFinal.setDate(dataFinal.getDate() + 1);
-    }
-    
-    // Contar os dias úteis necessários
-    while (diasAdicionados < diasUteis) {
-      const diaSemana = dataFinal.getDay();
-      // Se não for sábado (6) ou domingo (0), conta como dia útil
-      if (diaSemana !== 0 && diaSemana !== 6) {
-        diasAdicionados++;
-      }
-      // Se ainda não atingiu o número de dias úteis, avançar para o próximo dia
-      if (diasAdicionados < diasUteis) {
-        dataFinal.setDate(dataFinal.getDate() + 1);
-      }
-    }
-    
-    // Retornar no formato YYYY-MM-DDTHH:mm (usar hora padrão 18:00)
-    const year = dataFinal.getFullYear();
-    const month = String(dataFinal.getMonth() + 1).padStart(2, '0');
-    const day = String(dataFinal.getDate()).padStart(2, '0');
-    const hour = String(defaultHour).padStart(2, '0');
-    const minutes = String(defaultMinute).padStart(2, '0');
-    return `${year}-${month}-${day}T${hour}:${minutes}`;
-  };
-
   const handleCardSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -1353,6 +1351,16 @@ export default function SprintDetails() {
       return;
     }
     
+    // Concluir com pedido de data pendente: o supervisor decide antes (o servidor também recusa).
+    if (cardFormData.status === 'finalizado' && editingCard && editingCard.status !== 'finalizado') {
+      const impedimento = impedimentoParaConcluir(editingCard);
+      if (impedimento) {
+        setCardFormError(impedimento);
+        setCardFormLoading(false);
+        return;
+      }
+    }
+
     // Verificar se está editando um card de sprint finalizada
     if (editingCard && isCardFromFinishedSprint(editingCard)) {
       setCardFormError('Cards de sprints finalizadas não podem ser editados.');
@@ -1370,16 +1378,22 @@ export default function SprintDetails() {
       }
     }
     
-    // Validar se está mudando para uma etapa que exige dados obrigatórios
-    if (requiresRequiredData(cardFormData.status)) {
+    // Validar se está mudando para uma etapa que exige dados obrigatórios (ou, no
+    // card NOVO, os campos do RF1, que valem em qualquer coluna).
+    if (requiresRequiredData(cardFormData.status) || exigeCamposNovos(cardFormData.status, !editingCard)) {
       const validation = validateCardRequiredData(cardFormData);
       if (!validation.valid) {
-        const missingList = validation.missing.map((item, index) => `${index + 1}. ${capitalizeFirst(item)}`).join('\n');
+        const missingList = explicarPendencias(validation.missing, cardFormData, {
+          prioridade: { atuais: CARD_PRIORITIES_ATUAIS, antigas: CARD_PRIORITIES_ANTIGAS },
+          area: { atuais: CARD_AREAS_ATUAIS, antigas: CARD_AREAS_ANTIGAS },
+          tipo: { atuais: CARD_TYPES_ATUAIS, antigas: CARD_TYPES_ANTIGOS },
+        });
         const stageLabel = cardFormData.status === 'em_desenvolvimento' ? 'Em Desenvolvimento' :
                           cardFormData.status === 'parado_pendencias' ? 'Parado por Pendências' :
                           cardFormData.status === 'em_homologacao' ? 'Em Homologação' :
-                          cardFormData.status === 'finalizado' ? 'Concluído' : cardFormData.status;
-        setCardFormError(`Para o status "${stageLabel}", é necessário preencher:\n\n${missingList}.`);
+                          cardFormData.status === 'finalizado' ? 'Concluído' :
+                          (CARD_STATUSES.find((st) => st.value === cardFormData.status)?.label ?? cardFormData.status);
+        setCardFormError(`Para o status "${stageLabel}", corrija:\n\n${missingList}`);
         setCardFormLoading(false);
         return;
       }
@@ -1395,27 +1409,19 @@ export default function SprintDetails() {
         const minutes = String(now.getMinutes()).padStart(2, '0');
         cardFormData.data_inicio = `${year}-${month}-${day}T${hours}:${minutes}`;
       }
-      
-      // Se não tem data_fim mas tem estimativa de complexidade, sugerir data
-      if (!cardFormData.data_fim) {
-        const totalHours = calculateTotalTime();
-        if (totalHours > 0) {
-          const suggestedDate = calculateSuggestedEndDate(totalHours);
-          if (suggestedDate) {
-            cardFormData.data_fim = suggestedDate;
-          }
-        }
-      }
     }
-    
+
     cardSubmitInFlightRef.current = true;
     setCardFormLoading(true);
 
     try {
       // Garantir que datas vazias sejam null, não string vazia
-      const dataInicio = cardFormData.data_inicio && cardFormData.data_inicio.trim() !== '' 
-        ? cardFormData.data_inicio 
-        : null;
+      const dataInicio =
+        cardFormData.status === 'a_desenvolver'
+          ? null
+          : cardFormData.data_inicio && cardFormData.data_inicio.trim() !== ''
+            ? cardFormData.data_inicio
+            : null;
       const dataFim = cardFormData.data_fim && cardFormData.data_fim.trim() !== '' 
         ? cardFormData.data_fim 
         : null;
@@ -1432,60 +1438,38 @@ export default function SprintDetails() {
         data_inicio: dataInicio,
         data_fim: dataFim,
         projeto: selectedProjectForCard!,
-        // Incluir dados de estimativa de complexidade
-        complexidade_selected_items: Array.from(selectedTimeItems).length > 0 ? Array.from(selectedTimeItems) : [],
-        complexidade_selected_development: selectedDevelopment || null,
-        complexidade_custom_items: customTimeItems.length > 0 ? customTimeItems : [],
         links: cardLinks,
+        gerar_formulario_feedback: cardFormData.gerar_formulario_feedback,
+        solicitante_id: cardFormData.solicitante_id,
+        contato_id: cardFormData.contato_id,
+        data_inicio_prevista: cardFormData.data_inicio_prevista || null,
+        data_fim_prevista: cardFormData.data_fim_prevista || null,
+        prazo_solicitante: cardFormData.prazo_solicitante || null,
       };
-      
-      // Debug: log dos dados sendo enviados
-      console.log('[SprintDetails] Salvando card com dados de complexidade:', {
-        complexidade_selected_items: dataToSend.complexidade_selected_items,
-        complexidade_selected_development: dataToSend.complexidade_selected_development,
-        complexidade_custom_items: dataToSend.complexidade_custom_items,
-      });
 
       if (editingCard) {
         // Detectar alterações antes de atualizar
         const changes = detectCardChanges(editingCard, dataToSend, true); // excludeStatus=true porque mudanças de status são tratadas separadamente
-        
-        console.log('[SprintDetails] ANTES de atualizar - dados sendo enviados:', JSON.stringify(dataToSend, null, 2));
-        
-        const updatedCard = await cardService.update(editingCard.id, dataToSend);
-        
-        // Debug: log dos dados retornados do servidor
-        console.log('[SprintDetails] DEPOIS de atualizar - dados retornados do update():', {
-          id: updatedCard.id,
-          complexidade_selected_items: updatedCard.complexidade_selected_items,
-          complexidade_selected_development: updatedCard.complexidade_selected_development,
-          complexidade_custom_items: updatedCard.complexidade_custom_items,
-          fullResponse: JSON.stringify(updatedCard, null, 2)
-        });
-        
+
+        await cardService.update(editingCard.id, dataToSend);
+
         // Recarregar o card completo do servidor para garantir que temos todos os dados atualizados
         const refreshedCard = await cardService.getById(editingCard.id);
-        console.log('[SprintDetails] Card recarregado do servidor via getById():', {
-          id: refreshedCard.id,
-          complexidade_selected_items: refreshedCard.complexidade_selected_items,
-          complexidade_selected_development: refreshedCard.complexidade_selected_development,
-          complexidade_custom_items: refreshedCard.complexidade_custom_items,
-          fullResponse: JSON.stringify(refreshedCard, null, 2)
-        });
-        
+
         // Atualizar o card na lista local com os dados recarregados
-        setCards((prevCards) => {
-          const updated = prevCards.map((card) =>
-            card.id === editingCard.id 
-              ? { 
-                  ...refreshedCard, 
-                  responsavel_name: refreshedCard.responsavel_name ?? (refreshedCard.responsavel ? users.find(u => u.id === refreshedCard.responsavel)?.first_name : undefined)
-                } 
-              : card
-          );
-          console.log('[SprintDetails] Estado atualizado, card na lista:', updated.find(c => c.id === editingCard.id));
-          return updated;
-        });
+        setCards((prevCards) =>
+          prevCards.map((card) =>
+            card.id === editingCard.id
+              ? {
+                  ...refreshedCard,
+                  responsavel_name: refreshedCard.responsavel_name ?? (refreshedCard.responsavel ? users.find(u => u.id === refreshedCard.responsavel)?.first_name : undefined),
+                }
+              : card,
+          ),
+        );
+        marcarAplicadoLocalmente(editingCard.id);
+        // Invalida cache para próxima visita refletir a edição.
+        invalidateCardCaches();
         
         // Registrar log de alteração se houver mudanças
         if (changes.length > 0) {
@@ -1499,35 +1483,23 @@ export default function SprintDetails() {
           setLogsRefreshTrigger(prev => prev + 1);
         }
       } else {
-        const newCard = await cardService.create(dataToSend);
-        
-        // Criar TODOs automaticamente baseados na área do card
-        const todos = getTodosByArea(cardFormData.area);
-        if (todos.length > 0) {
-          try {
-            const todoPromises = todos.map((todo, index) =>
-              cardTodoService.create({
-                card: newCard.id,
-                label: todo.label,
-                is_original: true,
-                status: 'pending',
-                order: index,
-              })
-            );
-            await Promise.all(todoPromises);
-          } catch (error) {
-            console.error('Erro ao criar TODOs do card:', error);
-            // Não bloquear a criação do card se os TODOs falharem
-          }
-        }
-        
+        // O card nasce NESTA sprint: o projeto pode estar em mais de uma (RF9).
+        const newCard = await cardService.create({
+          ...dataToSend,
+          na_sprint: sprint && !sprint.finalizada ? sprint.id : undefined,
+        });
+
         // Adicionar o novo card à lista local sem recarregar tudo
         const cardWithUser = {
           ...newCard,
           responsavel_name: newCard.responsavel_name ?? (newCard.responsavel ? users.find(u => u.id === newCard.responsavel)?.first_name : undefined),
         };
         setCards((prevCards) => [...prevCards, cardWithUser]);
-        
+        marcarAplicadoLocalmente(newCard.id);
+
+        // Invalida cache para próxima visita já mostrar o novo card.
+        invalidateCardCaches();
+
         // Log de criação é criado automaticamente pelo backend
         // Atualizar trigger para recarregar logs em tempo real
         setLogsRefreshTrigger(prev => prev + 1);
@@ -1536,6 +1508,16 @@ export default function SprintDetails() {
     } catch (err: any) {
       const errorData = err.response?.data;
       let errorMessage = 'Erro ao salvar card';
+      if (errorData && typeof errorData === 'object') {
+        // Erro de cada campo novo do RF1 aparece embaixo do próprio campo.
+        const porCampo: Record<string, string> = {};
+        for (const campo of ['prioridade', 'area', 'tipo', 'solicitante_id', 'contato_id',
+          'data_inicio_prevista', 'data_fim_prevista', 'prazo_solicitante']) {
+          const v = (errorData as Record<string, unknown>)[campo];
+          if (Array.isArray(v) && v.length) porCampo[campo] = String(v[0]);
+        }
+        setErrosCamposNovos(porCampo);
+      }
       if (errorData) {
         if (typeof errorData === 'string') {
           errorMessage = errorData;
@@ -1557,6 +1539,44 @@ export default function SprintDetails() {
     }
   };
 
+  /** Cards fixados pelo usuário (Meus Afazeres → Cards Fixados). */
+  const [pinnedCardIds, setPinnedCardIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    let cancelled = false;
+    cardPinService
+      .list()
+      .then((pins) => {
+        if (cancelled) return;
+        setPinnedCardIds(new Set(pins.map((p) => p.card)));
+      })
+      .catch((err) => console.error('Erro ao carregar pins do usuário:', err));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleTogglePin = useCallback(async (cardId: string, pin: boolean) => {
+    setPinnedCardIds((prev) => {
+      const next = new Set(prev);
+      if (pin) next.add(cardId);
+      else next.delete(cardId);
+      return next;
+    });
+    try {
+      if (pin) await cardPinService.pin(cardId);
+      else await cardPinService.unpin(cardId);
+    } catch (err) {
+      console.error('Erro ao alternar pin do card:', err);
+      setPinnedCardIds((prev) => {
+        const next = new Set(prev);
+        if (pin) next.delete(cardId);
+        else next.add(cardId);
+        return next;
+      });
+    }
+  }, []);
+
   const handleDeleteCard = (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
     const card = cards.find(c => c.id === id);
@@ -1577,6 +1597,9 @@ export default function SprintDetails() {
       await cardService.delete(cardToDelete.id);
       // Remover o card da lista local sem recarregar tudo
       setCards((prevCards) => prevCards.filter((card) => card.id !== cardToDelete.id));
+      marcarAplicadoLocalmente(cardToDelete.id);
+      // Invalida cache para próxima visita.
+      invalidateCardCaches();
       setDeleteCardDialogOpen(false);
       setCardToDelete(null);
       if (editingCard?.id === cardToDelete.id || (cardId && String(cardToDelete.id) === String(cardId))) {
@@ -1633,7 +1656,7 @@ export default function SprintDetails() {
         fechamento_em: fechamentoIso,
       });
       setSprintDialogOpen(false);
-      loadData();
+      void loadData({ force: true });
     } catch (err: any) {
       const errorData = err.response?.data;
       let errorMessage = 'Erro ao salvar sprint';
@@ -1670,7 +1693,7 @@ export default function SprintDetails() {
     try {
       await sprintService.delete(sprint.id);
       setDeleteSprintDialogOpen(false);
-      navigate(ROUTES.sprint);
+      navigate(ROUTES.sprintGerenciar);
     } catch (error) {
       console.error('Erro ao excluir sprint:', error);
     } finally {
@@ -1690,7 +1713,7 @@ export default function SprintDetails() {
     try {
       await sprintService.finalizar(sprint.id);
       setFinalizarDialogOpen(false);
-      loadData();
+      void loadData({ force: true });
     } catch (err: any) {
       const detail = err.response?.data?.detail;
       setFinalizarError(typeof detail === 'string' ? detail : 'Erro ao finalizar sprint.');
@@ -1828,6 +1851,22 @@ export default function SprintDetails() {
   const sprintProjects = getProjectsForSprint(sprint.id);
   const status = getSprintStatus(sprint);
 
+  /** Duração da sprint — o mesmo texto que ficava na linha de baixo, agora
+   *  dentro da tag ao lado do título. Sai dos helpers já usados na página, para
+   *  a tag nunca discordar do resto da tela. */
+  const duracaoSprint = `${calcularDiasTotais(
+    sprintInicioDiaParaCalendario(sprint),
+    sprintFimDiaParaCalendario(sprint),
+  )} dias (${calcularDiasUteis(
+    sprintInicioDiaParaCalendario(sprint),
+    sprintFimDiaParaCalendario(sprint),
+  )} úteis)`;
+
+  /* O fluxo de feedback NÃO é mais desenhado aqui: ele passou para a aba
+     "Feedbacks" da página de Relatórios. Continua sendo um projeto por
+     dentro, mas some do quadro da sprint — que volta a mostrar só o
+     trabalho daquela sprint. */
+
   const sprintProjectsNoSuggestions = sprintProjects.filter((p) => {
     const normalizedName = normalizeProjectName(p.nome || '');
     return normalizedName !== 'sugestoes' && normalizedName !== 'suporte';
@@ -1837,30 +1876,26 @@ export default function SprintDetails() {
     sprintProjectIdsSet.has(String(c.projeto || '').trim()),
   );
   const visibleCardsForList = getFilteredAndSortedCards(sprintCardsForList);
-  const deliveredLateCount = sprintCardsForList.filter(
-    (card) =>
-      card.status === 'finalizado' &&
-      !!card.data_fim &&
-      new Date(card.data_fim).getTime() > new Date(sprint.fechamento_em).getTime(),
-  ).length;
-  const openLateCount = sprintCardsForList.filter(
-    (card) =>
-      card.status !== 'finalizado' &&
-      card.status !== 'inviabilizado' &&
-      !!card.data_fim &&
-      new Date(card.data_fim).getTime() < Date.now(),
-  ).length;
 
   const selectedColumnDefs = SPRINT_CARDS_COLUMN_DEFS.filter((c) => selectedColumnIds.includes(c.id));
   const selectedColumnDefsSafe = selectedColumnDefs;
+  // O selo "Atrasado" desta lista fica ao lado do prazo DO CARD, então tem de
+  // responder sobre o prazo do card — e passa pela mesma regra do kanban, das
+  // metricas e dos relatorios.
+  //
+  // Antes respondia outra coisa, e o rotulo acertava ao contrario: para card
+  // finalizado comparava o PRAZO com o fechamento da sprint, ignorando quando
+  // a entrega saiu. Medido na base: dos 902 cards finalizados com prazo, ele
+  // marcava 28 que NAO atrasaram e deixava sem selo os 100 que atrasaram —
+  // zero acertos em comum com a regra.
   const isCardLateForSprintView = (card: CardType): boolean => {
     if (!card.data_fim) return false;
-    const due = new Date(card.data_fim).getTime();
-    if (card.status === 'finalizado') {
-      return due > new Date(sprint.fechamento_em).getTime();
-    }
     if (card.status === 'inviabilizado') return false;
-    return due < Date.now();
+    if (card.status === 'finalizado') return entregueAtrasado(card);
+    // Retrato (card que seguiu para outra sprint): julgado no fechamento da sprint da foto,
+    // não por hoje. Ver `instanteDoVeredito`.
+    const quando = instanteDoVeredito(card);
+    return quando !== null && prazoVencido(card.data_fim, quando);
   };
 
   /** Nome base: «nome da sprint» - datahora (local), seguro para nome de arquivo */
@@ -1969,7 +2004,7 @@ export default function SprintDetails() {
     });
   };
 
-  const renderCard = (card: CardType) => {
+  const renderCard = (card: CardType, opts?: { mostrarProjeto?: boolean }) => {
     const isFinished = isCardFromFinishedSprint(card);
     const isCardDelivered = card.status === 'finalizado' || card.status === 'inviabilizado';
     // Permitir clique para visualização sempre (mesmo se sprint finalizada ou card finalizado)
@@ -1999,8 +2034,29 @@ export default function SprintDetails() {
               {card.nome}
             </span>
           </div>
+          {card.seguiu_para && (
+            <Badge variant="outline" className="shrink-0 text-[10px]">
+              → {card.seguiu_para}
+            </Badge>
+          )}
           {!isFinished && !isCardDelivered && (
             <div className="flex gap-[2px] opacity-0 group-hover:opacity-100 transition-opacity">
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleTogglePin(card.id, !pinnedCardIds.has(card.id));
+                }}
+                className="h-[24px] w-[24px]"
+                title={pinnedCardIds.has(card.id) ? 'Desafixar de Meus Afazeres' : 'Fixar em Meus Afazeres'}
+              >
+                {pinnedCardIds.has(card.id) ? (
+                  <PinOff className="h-[12px] w-[12px] text-[var(--color-primary)]" />
+                ) : (
+                  <Pin className="h-[12px] w-[12px] text-[var(--color-muted-foreground)]" />
+                )}
+              </Button>
               <Button
                 variant="ghost"
                 size="icon"
@@ -2009,12 +2065,24 @@ export default function SprintDetails() {
                   handleDeleteCard(e, card.id);
                 }}
                 className="h-[24px] w-[24px]"
+                title="Excluir card"
               >
                 <Trash2 className="h-[12px] w-[12px] text-red-500" />
               </Button>
             </div>
           )}
         </div>
+
+        {/* Na visão "Por status" os projetos se misturam na mesma coluna, então
+            o card diz de qual é. */}
+        {opts?.mostrarProjeto && (
+          <div className={cn('mt-[4px] flex items-center gap-[4px] text-[11px]', ink)}>
+            <FolderKanban className="h-[11px] w-[11px] shrink-0" />
+            <span className="truncate">
+              {sprintProjects.find((p) => String(p.id) === String(card.projeto))?.nome ?? 'Projeto'}
+            </span>
+          </div>
+        )}
 
         {/* Entrega (logo abaixo do nome) + Tag atrasado/pendencias alinhada à direita */}
         {card.data_fim && (
@@ -2088,7 +2156,7 @@ export default function SprintDetails() {
               {responsibleRoleLabel ? (
                 <Badge
                   variant="secondary"
-                  className={`text-[10px] px-[6px] py-[2px] rounded-full ${responsibleUser ? getRoleColor(responsibleUser.role) : ''}`}
+                  className={`whitespace-nowrap text-[10px] px-[6px] py-[2px] rounded-full ${responsibleUser ? getRoleColor(responsibleUser.role) : ''}`}
                 >
                   {responsibleRoleLabel}
                 </Badge>
@@ -2102,19 +2170,229 @@ export default function SprintDetails() {
             </div>
           )}
         </div>
-        <span
-          className={cn(
-            'text-[10px] px-[6px] py-[2px] rounded-full font-medium shrink-0',
-            showPriorityColorsOnCards
-              ? kanbanMutedChipOnPastelClass
-              : cn('bg-[var(--color-muted)]/50', ink),
+        <div className="flex items-center gap-[6px] shrink-0">
+          {card.score_final != null && (
+            <span
+              title={`Score: ${Number(card.score_final).toFixed(1)}`}
+              className="inline-flex items-center gap-[3px] rounded-full bg-[var(--color-primary)] px-[6px] py-[2px] text-[10px] font-semibold text-[var(--color-primary-foreground)]"
+            >
+              <Trophy className="h-[10px] w-[10px]" />
+              {Number(card.score_final).toFixed(1)}
+            </span>
           )}
-        >
-          {getPriorityLabel(card.prioridade)}
-        </span>
+          <span
+            className={cn(
+              'text-[10px] px-[6px] py-[2px] rounded-full font-medium',
+              showPriorityColorsOnCards
+                ? kanbanMutedChipOnPastelClass
+                : cn('bg-[var(--color-muted)]/50', ink),
+            )}
+          >
+            {getPriorityLabel(card.prioridade)}
+          </span>
+        </div>
       </div>
     </div>
     );
+  };
+
+  // Cards do "Meus Cards" (só calculado com o filtro ligado). Mesma regra de
+  // projetos do quadro por projeto: Sugestões e Suporte ficam de fora.
+  const projetosMeusCards = (meusCardsAtivo || meusCardsPorStatus)
+    ? sprintProjects.filter((p) => {
+        const nome = normalizeProjectName(p.nome || '');
+        return nome !== 'sugestoes' && nome !== 'suporte';
+      })
+    : [];
+  // Ordenação aplicada à lista TODA, não projeto a projeto: na visão por status
+  // os projetos dividem a coluna, e a ordem escolhida tem de valer entre eles.
+  const cardsMeusCards = (meusCardsAtivo || meusCardsPorStatus)
+    ? getFilteredAndSortedCards(projetosMeusCards.flatMap((p) => getCardsForProject(p.id)))
+    : [];
+  const projetosComCardsMeusCards = new Set(cardsMeusCards.map((c) => String(c.projeto))).size;
+
+  // Colunas da visão por status: união das etapas dos projetos em que há card.
+  // Um status que nenhuma etapa conhece (ex.: etapa removida do projeto) ganha
+  // coluna própria no fim — sumir com o card em silêncio seria pior.
+  const colunasMeusCards = (() => {
+    if (!meusCardsPorStatus) return [] as ProjectStageConfig[];
+    const idsComCard = new Set(cardsMeusCards.map((c) => String(c.projeto)));
+    const listas = projetosMeusCards
+      .filter((p) => idsComCard.has(String(p.id)))
+      .map((p) =>
+        projectKanbanStagesByProjectId[String(p.id)]?.length
+          ? projectKanbanStagesByProjectId[String(p.id)]
+          : DEFAULT_SPRINT_STAGE_CONFIGS,
+      );
+    const colunas = mesclarEtapas(listas.length > 0 ? listas : [DEFAULT_SPRINT_STAGE_CONFIGS]);
+    for (const card of cardsMeusCards) {
+      if (!colunas.some((c) => c.id === card.status)) {
+        colunas.push({
+          id: card.status,
+          label: OPCOES_DE_STATUS.find((st) => st.value === card.status)?.label ?? String(card.status),
+          is_terminal: false,
+          requires_required_data: false,
+        });
+      }
+    }
+    return colunas;
+  })();
+
+  // ---- Arrastar na visão "Por status" ----------------------------------------
+  // A decisão (pode? pede motivo? falta dado?) mora em `lib/arrastoPorStatus.ts`,
+  // com teste. Aqui só se executa o resultado. As regras espelham as de
+  // `ProjectDetails.handleDragEnd`: mudou lá, mude lá e aqui.
+  const rotuloDaEtapa = (id: string) =>
+    colunasMeusCards.find((c) => c.id === id)?.label
+    ?? OPCOES_DE_STATUS.find((st) => st.value === id)?.label
+    ?? id;
+
+  const mensagemDoServidor = (error: unknown, padrao: string): string => {
+    const dados = (error as { response?: { data?: unknown } })?.response?.data;
+    if (dados && typeof dados === 'object') {
+      const primeiro = Object.values(dados as Record<string, unknown>)[0];
+      if (Array.isArray(primeiro) && primeiro.length) return `${padrao}\n\n${String(primeiro[0])}`;
+      if (typeof primeiro === 'string') return `${padrao}\n\n${primeiro}`;
+    }
+    return padrao;
+  };
+
+  const avisar = (mensagem: string) => {
+    setAlertMessage(mensagem);
+    setAlertDialogOpen(true);
+  };
+
+  const registrarMovimento = async (card: CardType, tipo: string, descricao: string) => {
+    try {
+      await cardLogService.create({
+        card: card.id, tipo_evento: tipo, descricao, usuario: user?.id || null,
+      });
+      setLogsRefreshTrigger((prev) => prev + 1);
+    } catch (error) {
+      // O log não pode desfazer um movimento que o servidor já aceitou.
+      console.error('Erro ao criar log do card:', error);
+    }
+  };
+
+  /** Move o card JÁ (otimista) e desfaz se o servidor recusar. */
+  const moverCardArrastado = async (card: CardType, novoStatus: string, dataInicio?: string) => {
+    const anterior = card;
+    const extras = dataInicio ? { data_inicio: dataInicio } : {};
+    setCards((prev) => prev.map((c) => (c.id === card.id ? { ...c, status: novoStatus, ...extras } : c)));
+    assentarCard(card.id);
+    marcarAplicadoLocalmente(card.id);
+    try {
+      await cardService.update(card.id, { status: novoStatus, ...extras });
+      invalidateCardCaches();
+      await registrarMovimento(card, 'movimentado',
+        `${rotuloDaEtapa(anterior.status)} → ${rotuloDaEtapa(novoStatus)}`);
+    } catch (error) {
+      console.error('Erro ao mover card:', error);
+      setCards((prev) => prev.map((c) => (c.id === card.id ? anterior : c)));
+      avisar(mensagemDoServidor(error, `Não foi possível mover o card "${card.nome}".`));
+    }
+  };
+
+  const handleDragStartPorStatus = (event: { active: { id: string | number } }) => {
+    setCardArrastado(cards.find((c) => String(c.id) === String(event.active.id)) ?? null);
+    marcarArrastoNoDocumento(true);
+  };
+
+  /** Esc, ou soltar fora de coluna: não passa por `onDragEnd`, e sem isto o cursor de "agarrado" ficaria. */
+  const handleDragCancelPorStatus = () => {
+    setCardArrastado(null);
+    marcarArrastoNoDocumento(false);
+  };
+
+  const handleDragEndPorStatus = (event: { active: { id: string | number }; over: { id: string | number } | null }) => {
+    setCardArrastado(null);
+    marcarArrastoNoDocumento(false);
+    if (!event.over) return;
+    const card = cards.find((c) => String(c.id) === String(event.active.id));
+    if (!card) return;
+    const destino = String(event.over.id);
+    const projeto = projects.find((p) => String(p.id) === String(card.projeto));
+    const etapas = projectKanbanStagesByProjectId[String(card.projeto)]?.length
+      ? projectKanbanStagesByProjectId[String(card.projeto)]
+      : DEFAULT_SPRINT_STAGE_CONFIGS;
+
+    const decisao = decidirMovimento({
+      card,
+      destino,
+      etapasDoProjeto: etapas,
+      rotuloDoDestino: rotuloDaEtapa(destino),
+      nomeDoProjeto: projeto?.nome ?? '',
+      sprintFechada: isCardFromFinishedSprint(card),
+      projetoDeSistema: !!projeto?.is_system,
+      impedimentoParaConcluir: impedimentoParaConcluir(card),
+      opcaoAtual: (campo, valor) => ehOpcaoAtual(
+        campo === 'prioridade' ? CARD_PRIORITIES_ATUAIS
+          : campo === 'area' ? CARD_AREAS_ATUAIS : CARD_TYPES_ATUAIS,
+        valor ?? '',
+      ),
+    });
+
+    switch (decisao.tipo) {
+      case 'ignorar':
+        return;
+      case 'recusar':
+        avisar(decisao.mensagem);
+        return;
+      case 'faltam_dados':
+        avisar(
+          `O card "${card.nome}" não pode ir para "${rotuloDaEtapa(destino)}": faltam `
+          + `${decisao.faltando.join(', ')}.\n\nAbra o card, preencha e tente de novo.`,
+        );
+        return;
+      case 'pendencia':
+      case 'inviabilizar':
+      case 'concluir':
+        setFluxoDoArrasto({ tipo: decisao.tipo, card });
+        return;
+      case 'mover': {
+        let dataInicio: string | undefined;
+        if (decisao.preencherDataInicio) {
+          const agora = new Date();
+          const dois = (n: number) => String(n).padStart(2, '0');
+          dataInicio = `${agora.getFullYear()}-${dois(agora.getMonth() + 1)}-${dois(agora.getDate())}`
+            + `T${dois(agora.getHours())}:${dois(agora.getMinutes())}`;
+        }
+        void moverCardArrastado(card, destino, dataInicio);
+        return;
+      }
+    }
+  };
+
+  const confirmarFluxoDoArrasto = async (motivo?: string) => {
+    if (!fluxoDoArrasto) return;
+    const { tipo, card } = fluxoDoArrasto;
+    const novoStatus = tipo === 'pendencia' ? 'parado_pendencias'
+      : tipo === 'inviabilizar' ? 'inviabilizado' : 'finalizado';
+    // O servidor valida ANTES de o card mudar de coluna (motivo vazio, campo recusado):
+    // só depois da resposta ele se move, senão seria mover e voltar.
+    try {
+      await cardService.update(card.id, tipo === 'inviabilizar'
+        ? { status: novoStatus, motivo_inviabilizacao: motivo }
+        : { status: novoStatus });
+    } catch (error) {
+      console.error('Erro ao mover card:', error);
+      setFluxoDoArrasto(null);
+      avisar(mensagemDoServidor(error, `Não foi possível mover o card "${card.nome}" para "${rotuloDaEtapa(novoStatus)}".`
+        + (tipo === 'pendencia' ? '\n\nAbra o card, preencha os campos que faltam e tente de novo.' : '')));
+      return;
+    }
+    setCards((prev) => prev.map((c) => (c.id === card.id ? { ...c, status: novoStatus } : c)));
+    assentarCard(card.id);
+    marcarAplicadoLocalmente(card.id);
+    invalidateCardCaches();
+    const movimento = `${rotuloDaEtapa(card.status)} → ${rotuloDaEtapa(novoStatus)}`;
+    await registrarMovimento(
+      card,
+      tipo === 'pendencia' ? 'pendencia' : 'movimentado',
+      tipo === 'pendencia' ? `${movimento}\n\nMotivo: ${motivo}`
+        : tipo === 'inviabilizar' ? `${movimento}\n\nMotivo da inviabilização: ${motivo}` : movimento,
+    );
+    setFluxoDoArrasto(null);
   };
 
   return (
@@ -2138,87 +2416,158 @@ export default function SprintDetails() {
               <h1 className="text-2xl font-bold text-[var(--color-foreground)]">
                 {sprint.nome}
               </h1>
+              {/* A duração entra na própria tag, separada por "|". Antes ela era
+                  uma terceira linha abaixo do título; ali competia por atenção
+                  com o período, que é a informação que muda. */}
               {sprint.finalizada ? (
-                <Badge variant="secondary">Finalizada</Badge>
+                <Badge variant="secondary">Finalizada | {duracaoSprint}</Badge>
               ) : (
-                <Badge variant={status.variant}>{status.label}</Badge>
+                <Badge variant={status.variant}>{status.label} | {duracaoSprint}</Badge>
+              )}
+              {/* Editar/excluir ficam COLADOS na sprint que eles afetam. Antes
+                  moravam no canto direito do header, longe do nome — o que numa
+                  tela cheia de outros botões deixava ambíguo o que seria
+                  editado ou apagado. */}
+              {canCreate && sprint && !isSprintFinished(sprint) && (
+                <div className="flex items-center gap-[4px]">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={openEditSprintDialog}
+                    className="h-[32px] w-[32px]"
+                    title="Editar sprint"
+                  >
+                    <Pencil className="h-[16px] w-[16px]" />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={handleDeleteSprint}
+                    className="h-[32px] w-[32px]"
+                    title="Excluir sprint"
+                  >
+                    <Trash2 className="h-[16px] w-[16px] text-red-500" />
+                  </Button>
+                </div>
               )}
             </div>
             <div className="flex items-center gap-[16px] mt-[4px] text-sm text-[var(--color-muted-foreground)]">
               <span className="flex items-center gap-[4px]">
-                <User className="h-[14px] w-[14px]" />
-                {sprint.supervisor_name || 'N/A'}
-              </span>
-              <span className="flex items-center gap-[4px]">
                 <Calendar className="h-[14px] w-[14px]" />
                 {formatDateTime(sprint.data_inicio)} → {formatDateTime(sprint.fechamento_em)}
-              </span>
-              <span className="flex items-center gap-[4px]">
-                <Clock className="h-[14px] w-[14px]" />
-                {calcularDiasTotais(sprintInicioDiaParaCalendario(sprint), sprintFimDiaParaCalendario(sprint))} dias ({calcularDiasUteis(sprintInicioDiaParaCalendario(sprint), sprintFimDiaParaCalendario(sprint))} úteis)
-              </span>
-              <span className="flex items-center gap-[6px]">
-                <Badge variant="outline" className="text-[11px]">
-                  Entregues atrasados: {deliveredLateCount}
-                </Badge>
-                <Badge variant="outline" className="text-[11px]">
-                  Abertos atrasados: {openLateCount}
-                </Badge>
               </span>
             </div>
           </div>
         </div>
         <div className="flex gap-[8px]">
-          {canCreate && (
-            <Button 
-              onClick={openCreateProjectDialog}
-              disabled={sprint && isSprintFinished(sprint)}
-              className={sprint && isSprintFinished(sprint) ? 'opacity-50 cursor-not-allowed' : ''}
-            >
-              {sprint && isSprintFinished(sprint) ? (
-                <>
-                  <Lock className="mr-[8px] h-[16px] w-[16px]" />
-                  Novo Projeto
-                </>
-              ) : (
-                <>
-                  <Plus className="mr-[8px] h-[16px] w-[16px]" />
-                  Novo Projeto
-                </>
+          {/* Atalhos Rápidos — bloco idêntico ao do Dashboard (rótulo em cima,
+              botões numa linha abaixo), dimensionado só ao conteúdo (shrink-0).
+              "Projeto" veio para cá do canto direito do header: é uma ação de
+              criação como as outras, e mantê-la avulsa duplicava o mesmo tipo de
+              botão em dois cantos da mesma tela. */}
+          <div className="shrink-0 rounded-lg border border-[var(--color-border)] bg-[var(--color-card)]/40 px-3 py-2.5">
+            <div className="text-[10px] uppercase tracking-wider font-medium text-[var(--color-muted-foreground)] mb-2">
+              Atalhos Rápidos
+            </div>
+            <div className="flex gap-2">
+              {canCreate && (
+                <Button
+                  type="button"
+                  variant="default"
+                  onClick={openCreateProjectDialog}
+                  disabled={sprint && isSprintFinished(sprint)}
+                  className="gap-2"
+                  title={sprint && isSprintFinished(sprint)
+                    ? 'Sprint finalizada — não é possível criar projeto'
+                    : 'Novo projeto'}
+                >
+                  {sprint && isSprintFinished(sprint) ? (
+                    <Lock className="h-4 w-4" />
+                  ) : (
+                    <Plus className="h-4 w-4" />
+                  )}
+                  Projeto
+                </Button>
               )}
-            </Button>
-          )}
-          {canFinalizar && sprint && !sprint.finalizada && (
-            <Button
-              variant="outline"
-              size="default"
-              onClick={handleFinalizarSprint}
-              className="h-[40px]"
-            >
-              <CheckCircle2 className="mr-[8px] h-[16px] w-[16px] text-green-600" />
-              Finalizar sprint
-            </Button>
-          )}
-          {canCreate && sprint && !isSprintFinished(sprint) && (
-            <>
+              {podeAprovar && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => abrirAprovacoes()}
+                  className="gap-2"
+                >
+                  <ClipboardCheck className="h-4 w-4" />
+                  Aprovações ({totalPendente})
+                </Button>
+              )}
               <Button
+                type="button"
                 variant="outline"
-                size="icon"
-                onClick={openEditSprintDialog}
-                className="h-[40px] w-[40px]"
+                onClick={() => abrirDemandas('minhas')}
+                className="gap-2"
+                title="Editar ou retirar as demandas que você criou e ainda não foram avaliadas"
               >
-                <Pencil className="h-[16px] w-[16px]" />
+                <Lightbulb className="h-4 w-4" />
+                Minhas demandas
+              </Button>
+              {(podeArquivarProjetos || canCreate) && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setGerenciarProjetosOpen(true)}
+                  className="gap-2"
+                >
+                  <FolderKanban className="h-4 w-4" />
+                  Gerenciar Projetos
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="default"
+                onClick={() => setQuickCreateOpen(true)}
+                className="gap-2"
+                title="Novo card"
+              >
+                <Plus className="h-4 w-4" />
+                Card
               </Button>
               <Button
-                variant="outline"
-                size="icon"
-                onClick={handleDeleteSprint}
-                className="h-[40px] w-[40px]"
+                type="button"
+                variant={meusCardsAtivo ? 'default' : 'outline'}
+                aria-pressed={meusCardsAtivo}
+                onClick={() => {
+                  // Já estamos nesta sprint — seta o filtro direto em vez de
+                  // navegar pra `?dev=<id>`: como a URL não muda (mesma
+                  // rota), o Router não gera nova location e o efeito que lê
+                  // o query param não dispara de novo. Isso deixava o botão
+                  // "morto" depois de limpar o filtro pela barra (que só
+                  // mexe no state, nunca na URL) e clicar de novo.
+                  // Toggle: clicar de novo com o filtro já ativo desliga.
+                  if (!user?.id) return;
+                  setProjectDeveloperFilter(meusCardsAtivo ? '' : String(user.id));
+                }}
+                disabled={!sprint}
+                title={!sprint ? 'Nenhuma sprint em andamento' : undefined}
+                className="gap-2"
               >
-                <Trash2 className="h-[16px] w-[16px] text-red-500" />
+                <ListChecks className="h-4 w-4" />
+                Meus Cards
               </Button>
-            </>
-          )}
+              {sprint && isSprintEmAndamentoJanela(sprint) && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => navigate(ROUTES.sprintGerenciar, {
+                    state: retornoPara(ROUTES.sprintPorId(String(sprint.id)), 'Sprint'),
+                  })}
+                  className="gap-2"
+                >
+                  <FolderKanban className="h-4 w-4" />
+                  Gerenciar Sprints
+                </Button>
+              )}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -2237,7 +2586,7 @@ export default function SprintDetails() {
             />
           </div>
 
-          {/* 2–5. Mesmo gap-[8px] que Finalizar sprint | lápis | lixeira — um único flex, sem wrapper que estique */}
+          {/* 2–5. Mesmo gap-[8px] que Gerenciar Sprints | lápis | lixeira — um único flex, sem wrapper que estique */}
           <div className="flex w-full min-w-0 flex-col gap-[8px] sm:flex-row sm:flex-wrap sm:items-stretch sm:gap-[8px] lg:w-auto lg:flex-nowrap lg:items-center lg:gap-[8px]">
           {/* 2. Opções */}
           <div className="flex shrink-0 items-center">
@@ -2254,20 +2603,48 @@ export default function SprintDetails() {
                     <ChevronDown className="h-[16px] w-[16px] shrink-0 opacity-60" />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-[min(100vw-24px,300px)] overflow-hidden p-0">
+                {/* A altura máxima e a rolagem são do próprio DropdownMenuContent,
+                    que MEDE o espaço até a borda da janela. Não cravar `max-h`
+                    aqui é o ponto: o menu abre em alturas diferentes conforme a
+                    página, e um valor fixo ou sobra espaço ou volta a cortar. */}
+                <DropdownMenuContent
+                  align="end"
+                  className="w-[min(100vw-24px,300px)] p-0"
+                >
                   <div className="border-b border-[var(--color-border)] bg-[var(--color-muted)]/25 px-3 py-2.5">
                     <p className="text-sm font-semibold text-[var(--color-foreground)]">Sprint</p>
                     <p className="mt-0.5 text-[11px] leading-tight text-[var(--color-muted-foreground)]">
-                      Visualização da página e exportação dos cards
+                      {canCompartilhar && sprint
+                        ? 'Acesso, visualização da página e exportação dos cards'
+                        : 'Visualização da página e exportação dos cards'}
                     </p>
                   </div>
                   <div className="p-1.5">
+                    {canCompartilhar && sprint && (
+                      <>
+                        <p className="mb-1 px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted-foreground)]">
+                          Acesso
+                        </p>
+                        <DropdownMenuItem
+                          className="gap-2 rounded-md py-2.5"
+                          onClick={() => setCompartilharOpen(true)}
+                        >
+                          <Share2 className="h-4 w-4 shrink-0 text-[var(--color-primary)]" />
+                          <span className="flex-1 text-left">Compartilhar entre setores</span>
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator className="my-2" />
+                      </>
+                    )}
+                    <p className="mb-1 px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted-foreground)]">
+                      Exibição
+                    </p>
                     <p className="mb-1 px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted-foreground)]">
                       Modo de visualização
                     </p>
                     <DropdownMenuItem
                       className="gap-2 rounded-md py-2.5"
                       onClick={() => setViewMode('kanban')}
+                      closeOnSelect={false}
                     >
                       <LayoutGrid className="h-4 w-4 shrink-0 text-[var(--color-primary)]" />
                       <span className="flex-1 text-left font-medium">Kanban</span>
@@ -2280,6 +2657,7 @@ export default function SprintDetails() {
                     <DropdownMenuItem
                       className="gap-2 rounded-md py-2.5"
                       onClick={() => setViewMode('lista')}
+                      closeOnSelect={false}
                     >
                       <List className="h-4 w-4 shrink-0 text-[var(--color-primary)]" />
                       <span className="flex-1 text-left font-medium">Lista</span>
@@ -2384,7 +2762,7 @@ export default function SprintDetails() {
                       <Filter className="h-4 w-4 shrink-0 text-[var(--color-muted-foreground)]" />
                       <span className="min-w-0 truncate text-left text-sm whitespace-nowrap">
                         {projectStatusFilter
-                          ? CARD_STATUSES.find((s) => s.value === projectStatusFilter)?.label ??
+                          ? OPCOES_DE_STATUS.find((s) => s.value === projectStatusFilter)?.label ??
                             'Status'
                           : 'Todos os status'}
                       </span>
@@ -2419,7 +2797,7 @@ export default function SprintDetails() {
                       <span className="flex-1 text-left font-medium">Todos os status</span>
                     </DropdownMenuItem>
                     <DropdownMenuSeparator className="my-1.5" />
-                    {CARD_STATUSES.map((st) => (
+                    {OPCOES_DE_STATUS.map((st) => (
                       <DropdownMenuItem
                         key={st.value}
                         className="gap-2 rounded-md py-2.5"
@@ -2439,8 +2817,11 @@ export default function SprintDetails() {
             </div>
           {/* 4. Desenvolvedores */}
             <div className="min-w-0 w-full shrink-0 sm:w-[220px] sm:max-w-full lg:w-[220px] lg:max-w-[220px]">
+              {/* Lista completa: o UserSelect recorta as OPÇÕES por permissão
+                  (quem participa do trabalho) e mantém resolvível o
+                  responsável já gravado que ficou fora do recorte. */}
               <UserSelect
-                users={users.filter((u) => u.role !== 'admin')}
+                users={users}
                 value={projectDeveloperFilter}
                 onChange={setProjectDeveloperFilter}
                 placeholder="Todos os responsáveis"
@@ -2538,8 +2919,119 @@ export default function SprintDetails() {
         )}
       </div>
 
+      {/* Resumo e a flag "Por status": no Meus Cards e também na visão geral da sprint */}
+      {viewMode === 'kanban' && (meusCardsAtivo || sprintProjects.length > 0) && (
+        <div className="mb-[16px] flex flex-shrink-0 items-center justify-between gap-[12px]">
+          <div>
+            <h2 className="text-base font-semibold text-[var(--color-foreground)]">
+              {meusCardsAtivo ? 'Meus Cards' : 'Visão geral'} · {sprint.nome}
+            </h2>
+            {(meusCardsAtivo || meusCardsPorStatus) && (
+              <p className="text-xs text-[var(--color-muted-foreground)]">
+                {cardsMeusCards.length} {cardsMeusCards.length === 1 ? 'card' : 'cards'} em{' '}
+                {projetosComCardsMeusCards} {projetosComCardsMeusCards === 1 ? 'projeto' : 'projetos'}
+              </p>
+            )}
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant={meusCardsPorStatus ? 'default' : 'outline'}
+            aria-pressed={meusCardsPorStatus}
+            onClick={() => setMeusCardsPorStatus((v) => !v)}
+            className="gap-2"
+            title="Um único kanban, com uma coluna por status e os cards de todos os projetos juntos"
+          >
+            <ListChecks className="h-4 w-4" />
+            Por status
+          </Button>
+        </div>
+      )}
+
+      {/* "Por status": um kanban só, uma coluna por status */}
+      {viewMode === 'kanban' && meusCardsPorStatus && (
+        <div className="flex-1 min-h-0 flex flex-col">
+          {cardsMeusCards.length === 0 ? (
+            <Card className="flex-1">
+              <CardContent className="flex h-full flex-col items-center justify-center py-[48px]">
+                <LayoutGrid className="mb-[16px] h-[48px] w-[48px] text-[var(--color-muted-foreground)]" />
+                <p className="text-lg font-medium text-[var(--color-foreground)]">
+                  {meusCardsAtivo ? 'Nenhum card seu nesta sprint' : 'Nenhum card nesta sprint com esses filtros'}
+                </p>
+              </CardContent>
+            </Card>
+          ) : (
+            <DndContext
+              sensors={sensoresPorStatus}
+              collisionDetection={pointerWithin}
+              measuring={MEDICAO_DO_ARRASTO}
+              onDragStart={handleDragStartPorStatus}
+              onDragEnd={handleDragEndPorStatus}
+              onDragCancel={handleDragCancelPorStatus}
+            >
+            <div className="flex flex-1 min-h-0 gap-[16px] overflow-x-auto pb-[16px]">
+              {colunasMeusCards.map((coluna) => {
+                const cardsDaColuna = cardsMeusCards.filter((c) => c.status === coluna.id);
+                return (
+                  <ColunaSoltavel
+                    key={coluna.id}
+                    id={coluna.id}
+                    className={cn(
+                      'flex h-full w-[300px] flex-shrink-0 flex-col rounded-[12px] border',
+                      'border-[var(--color-border)] bg-[var(--color-muted)]/30',
+                    )}
+                  >
+                    <div className="border-b border-[var(--color-border)] p-[12px]">
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--color-muted-foreground)]">
+                        {coluna.label}
+                        {cardsDaColuna.length > 0 && (
+                          <span className="ml-[6px]">{cardsDaColuna.length}</span>
+                        )}
+                      </h3>
+                    </div>
+                    <div className="min-h-0 flex-1 space-y-[8px] overflow-y-auto p-[12px]">
+                      {cardsDaColuna.length > 0 ? (
+                        cardsDaColuna.map((c) => (
+                          <CartaoArrastavel
+                            key={c.id}
+                            cardId={String(c.id)}
+                            desabilitado={
+                              c.status === 'finalizado' || c.status === 'inviabilizado'
+                              || !!c.seguiu_para || isCardFromFinishedSprint(c)
+                            }
+                          >
+                            {renderCard(c, { mostrarProjeto: true })}
+                          </CartaoArrastavel>
+                        ))
+                      ) : (
+                        <div className="py-[16px] text-center text-xs text-[var(--color-muted-foreground)]">
+                          Nenhum card
+                        </div>
+                      )}
+                    </div>
+                  </ColunaSoltavel>
+                );
+              })}
+            </div>
+            {/* O CLONE VAI PARA O `body`: a tela vive dentro de `.pagina-entra`, cuja animação de
+                `transform` cria um containing block e desloca o `position: fixed` do overlay
+                (mesma razão do quadro do projeto). `createPortal` tira o nó dessa árvore no
+                DOM sem tirá-lo da árvore do React, então o `DndContext` ainda o enxerga. */}
+            {createPortal(
+              <DragOverlay dropAnimation={ANIMACAO_DE_SOLTAR_ESTILINGUE}>
+                {cardArrastado ? (
+                  <ArrastoEstilingue>{renderCard(cardArrastado, { mostrarProjeto: true })}</ArrastoEstilingue>
+                ) : null}
+              </DragOverlay>,
+              document.body,
+            )}
+            </DndContext>
+          )}
+        </div>
+      )}
+
       {/* Kanban de Projetos */}
-      {viewMode === 'kanban' && (
+      {viewMode === 'kanban' && !meusCardsPorStatus && (
       <div className="flex-1 min-h-0 flex flex-col">
         {sprintProjects.length === 0 ? (
           <Card className="flex-1">
@@ -2550,7 +3042,7 @@ export default function SprintDetails() {
               </p>
               <p className="text-[var(--color-muted-foreground)] mb-[16px]">
                 {canCreate 
-                  ? 'Clique em "Novo Projeto" para criar o primeiro.' 
+                  ? 'Use o botão "Projeto" em Atalhos Rápidos para criar o primeiro.' 
                   : 'Os projetos aparecerão aqui.'}
               </p>
               {canCreate && (
@@ -2576,7 +3068,7 @@ export default function SprintDetails() {
           </Card>
         ) : (
           <div className="flex gap-[16px] overflow-x-auto pb-[16px] flex-1 min-h-0">
-            {sprintProjects
+            {ordenarPorCards(sprintProjects, cards, isProjetoMonitoramento)
               .filter((project) => {
                 // Ocultar projetos especiais do Kanban da sprint
                 const normalizedName = normalizeProjectName(project.nome || '');
@@ -2619,72 +3111,47 @@ export default function SprintDetails() {
               .map((project) => {
               const projectCards = getCardsForProject(project.id);
               const filteredCards = getFilteredAndSortedCards(projectCards);
-              
-              // Debug: Log para projetos específicos
-              if (project.nome.toLowerCase().includes('certidões') || project.nome.toLowerCase().includes('certidoes') ||
-                  project.nome.toLowerCase().includes('portalbwa')) {
-                const allCardsForProject = cards.filter(c => {
-                  const cardProjeto = String(c.projeto || '');
-                  const projectId = String(project.id || '');
-                  return cardProjeto === projectId;
-                });
-                const cardsByStatus = allCardsForProject.reduce((acc, card) => {
-                  acc[card.status] = (acc[card.status] || 0) + 1;
-                  return acc;
-                }, {} as Record<string, number>);
-                console.log(`Projeto ${project.nome} - Debug:`, {
-                  projectId: project.id,
-                  projectIdType: typeof project.id,
-                  projectName: project.nome,
-                  allCards: cards.length,
-                  allCardsForProject: allCardsForProject.length,
-                  projectCards: projectCards.length,
-                  filteredCards: filteredCards.length,
-                  cardsByStatus: cardsByStatus,
-                  activeFilters: {
-                    cardSearchQuery: cardSearchQuery,
-                    projectStatusFilter: projectStatusFilter,
-                    projectDeveloperFilter: projectDeveloperFilter
-                  },
-                  filteredCardsByStatus: filteredCards.reduce((acc, card) => {
-                    acc[card.status] = (acc[card.status] || 0) + 1;
-                    return acc;
-                  }, {} as Record<string, number>),
-                  allCardsList: allCardsForProject.map(c => ({ 
-                    id: c.id, 
-                    nome: c.nome, 
-                    status: c.status,
-                    projeto: c.projeto,
-                    projetoType: typeof c.projeto
-                  }))
-                });
-              }
-              
+
               // Etapas configuradas para este projeto (ordem definida pelo supervisor)
               const configuredStages =
                 projectKanbanStagesByProjectId[String(project.id)]?.length
                   ? projectKanbanStagesByProjectId[String(project.id)]
                   : DEFAULT_SPRINT_STAGE_CONFIGS;
 
+              const ehMonitoramento = isProjetoMonitoramento(project);
+
               return (
                 <div
                   key={project.id}
-                  className="flex-shrink-0 w-[320px] bg-[var(--color-muted)]/30 rounded-[12px] border border-[var(--color-border)] flex flex-col h-full"
+                  className={cn(
+                    'flex-shrink-0 w-[320px] rounded-[12px] border flex flex-col h-full',
+                    'bg-[var(--color-muted)]/30 border-[var(--color-border)]',
+                  )}
                 >
                   {/* Header da Coluna (Projeto) */}
-                  <div 
+                  <div
                     className="p-[16px] border-b border-[var(--color-border)] cursor-pointer hover:bg-[var(--color-muted)]/50 transition-colors"
                     onClick={() => navigate(ROUTES.projeto(String(project.id)))}
                   >
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-[12px] flex-1">
                         <div className="flex h-[32px] w-[32px] items-center justify-center rounded-[8px] bg-[var(--color-primary)]/10">
-                          <FolderKanban className="h-[16px] w-[16px] text-[var(--color-primary)]" />
+                          {/* Balão de fala no fluxo de feedback: o ícone é o que
+                              diferencia a coluna à distância, já que a estrutura
+                              é a mesma dos projetos comuns. */}
+                          {ehMonitoramento ? (
+                            <MessageCircle className="h-[16px] w-[16px] text-[var(--color-primary)]" />
+                          ) : (
+                            <FolderKanban className="h-[16px] w-[16px] text-[var(--color-primary)]" />
+                          )}
                         </div>
                         <div className="flex-1">
                           <h3 className="font-semibold text-[var(--color-foreground)]">
                             {project.nome}
                           </h3>
+                          {project.arquivado && (
+                            <Badge variant="secondary" className="mr-2">Arquivado</Badge>
+                          )}
                           <span className="text-xs text-[var(--color-muted-foreground)]">
                             {(cardSearchQuery || projectStatusFilter || projectDeveloperFilter)
                               ? `${filteredCards.length} de ${projectCards.length} cards`
@@ -2692,8 +3159,12 @@ export default function SprintDetails() {
                           </span>
                         </div>
                       </div>
+                      {/* O fluxo de feedback é mantido pelo sistema: nada de
+                          criar, editar ou excluir. O backend recusa os três
+                          verbos (CardViewSet e kanban-config/move-cards); aqui
+                          os botões somem para não oferecer o que a API nega. */}
                       <div className="flex gap-[4px]" onClick={(e) => e.stopPropagation()}>
-                        {canCreate && !isProjectFromFinishedSprint(project) && (
+                        {canCreate && !ehMonitoramento && !isProjectFromFinishedSprint(project) && (
                           <>
                             <Button
                               variant="ghost"
@@ -2713,7 +3184,7 @@ export default function SprintDetails() {
                             </Button>
                           </>
                         )}
-                        {canCreateCard && !isProjectFromFinishedSprint(project) && (
+                        {canCreateCard && !ehMonitoramento && !project.arquivado && !isProjectFromFinishedSprint(project) && (
                           <Button
                             variant="default"
                             size="sm"
@@ -2746,7 +3217,7 @@ export default function SprintDetails() {
                           </h4>
                           <div className="space-y-[8px]">
                             {stageCards.length > 0 ? (
-                              stageCards.map(renderCard)
+                              stageCards.map((c) => renderCard(c))
                             ) : (
                               <div className="text-center py-[16px] text-xs text-[var(--color-muted-foreground)]">
                                 Nenhum card
@@ -2777,7 +3248,7 @@ export default function SprintDetails() {
                 </p>
                 <p className="text-[var(--color-muted-foreground)] mb-[16px] text-center">
                   {canCreate
-                    ? 'Clique em "Novo Projeto" para criar o primeiro.'
+                    ? 'Use o botão "Projeto" em Atalhos Rápidos para criar o primeiro.'
                     : 'Os projetos aparecerão aqui.'}
                 </p>
                 {canCreate && (
@@ -3079,26 +3550,61 @@ export default function SprintDetails() {
               </div>
             )}
 
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setSprintDialogOpen(false)}>
-                Cancelar
-              </Button>
-              <Button type="submit" disabled={sprintFormLoading}>
-                {sprintFormLoading ? (
-                  <>
-                    <Loader2 className="mr-[8px] h-[16px] w-[16px] animate-spin" />
-                    Salvando...
-                  </>
-                ) : (
-                  'Salvar Alterações'
-                )}
-              </Button>
+            <DialogFooter className="flex-col gap-[12px] sm:flex-row sm:items-center sm:justify-between">
+              {canFinalizar && sprint && !sprint.finalizada && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setSprintDialogOpen(false);
+                    handleFinalizarSprint();
+                  }}
+                  className="w-full sm:w-auto border-green-200 text-green-700 hover:bg-green-50"
+                >
+                  <CheckCircle2 className="mr-[8px] h-[16px] w-[16px]" />
+                  Finalizar sprint
+                </Button>
+              )}
+              <div className="flex w-full gap-[8px] sm:w-auto sm:justify-end">
+                <Button type="button" variant="outline" onClick={() => setSprintDialogOpen(false)}>
+                  Cancelar
+                </Button>
+                <Button type="submit" disabled={sprintFormLoading}>
+                  {sprintFormLoading ? (
+                    <>
+                      <Loader2 className="mr-[8px] h-[16px] w-[16px] animate-spin" />
+                      Salvando...
+                    </>
+                  ) : (
+                    'Salvar Alterações'
+                  )}
+                </Button>
+              </div>
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
 
       {/* Project Dialog */}
+      <GerenciarProjetosDialog
+        open={gerenciarProjetosOpen}
+        onOpenChange={setGerenciarProjetosOpen}
+        sprintAtualId={String(sprint.id)}
+        podeArquivar={podeArquivarProjetos}
+        onNovoProjeto={
+          canCreate && !isSprintFinished(sprint)
+            ? () => {
+                setGerenciarProjetosOpen(false);
+                openCreateProjectDialog();
+              }
+            : undefined
+        }
+        onMudou={() => {
+          invalidateCardCaches();
+          void loadDataRef.current?.({ force: true });
+        }}
+      />
+
       <Dialog open={projectDialogOpen} onOpenChange={setProjectDialogOpen}>
         <DialogContent onClose={() => setProjectDialogOpen(false)}>
           <DialogHeader>
@@ -3135,6 +3641,39 @@ export default function SprintDetails() {
               />
             </div>
 
+            {/* Etapas iniciais do kanban: só ao criar, e só para quem gerencia projetos */}
+            {!editingProject && hasPermission(user, 'manage_projects') && (
+              <div className="space-y-[8px]">
+                <Label>Etapas iniciais do Kanban</Label>
+                {carregandoEtapas ? (
+                  <div className="flex items-center gap-[8px] text-sm text-[var(--color-muted-foreground)]">
+                    <Loader2 className="h-[16px] w-[16px] animate-spin" />
+                    Carregando etapas...
+                  </div>
+                ) : (
+                  <>
+                    <div className="max-h-[200px] space-y-[8px] overflow-y-auto rounded-[10px] border border-[var(--color-border)] bg-[var(--color-muted)]/20 p-[12px]">
+                      {ordenarEtapas(etapasGlobais).map((etapa) => (
+                        <label key={etapa.key} className="flex cursor-pointer select-none items-center gap-[10px]">
+                          <input
+                            type="checkbox"
+                            checked={etapasEscolhidas.includes(etapa.key)}
+                            onChange={(e) => setEtapasEscolhidas((prev) => (
+                              e.target.checked ? Array.from(new Set([...prev, etapa.key])) : prev.filter((k) => k !== etapa.key)
+                            ))}
+                          />
+                          <span className="text-sm">{etapa.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                    <p className="text-xs text-[var(--color-muted-foreground)]">
+                      Se nenhuma etapa for marcada, o projeto é criado com as etapas padrão.
+                    </p>
+                  </>
+                )}
+              </div>
+            )}
+
             {projectFormError && (
               <div className="p-[8px] text-sm text-[var(--color-destructive)] bg-red-50 border border-red-200 rounded-[8px]">
                 {projectFormError}
@@ -3163,9 +3702,14 @@ export default function SprintDetails() {
       </Dialog>
 
       {/* Card Dialog */}
+      {/* O card some da tela enquanto a solicitação de reabertura está aberta,
+          mas `cardDialogOpen` continua TRUE de propósito: o efeito de deep link
+          (que observa `cardDialogOpen` e a URL) reabriria o card na hora se o
+          estado virasse false, engolindo o modal — era essa a piscada. Derivar
+          a visibilidade aqui mantém aquele efeito quieto e faz o card
+          reaparecer sozinho quando a solicitação fecha, sem restaurar nada. */}
       <Dialog
-        open={cardDialogOpen}
-        reserveRightPx={editingCard && logsModalOpen ? CARD_TIMELINE_LAYOUT_RESERVE_PX : undefined}
+        open={cardDialogOpen && !reopenRequestOpen}
         onOpenChange={(open) => {
           if (open) {
             setCardDialogOpen(true);
@@ -3210,63 +3754,92 @@ export default function SprintDetails() {
               />
             </div>
 
-            <div className="space-y-[8px]">
-              <Label htmlFor="card-descricao">Descrição / Instruções</Label>
-              <Textarea
-                id="card-descricao"
-                placeholder="Descreva o card, instruções detalhadas, requisitos, etc..."
-                value={cardFormData.descricao}
-                onChange={(e) => setCardFormData({ ...cardFormData, descricao: e.target.value })}
-                rows={4}
-                disabled={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
-              />
-            </div>
+            <DescricaoDoCard
+              id="card-descricao"
+              placeholder="Descreva o card, instruções detalhadas, requisitos, etc..."
+              value={cardFormData.descricao}
+              onChange={(valor) => setCardFormData((prev) => ({ ...prev, descricao: valor }))}
+              disabled={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
+            />
 
             {/* ── Links do Card ─────────────────────────────────── */}
             <div className="space-y-[12px] rounded-lg border border-[var(--color-border)] p-[12px]">
               <div className="space-y-[6px]">
                 <Label htmlFor="card-script_url">Link do Script</Label>
-                <div className="flex items-center gap-[6px]">
+                {(!cardFormData.script_url || editingScript) ? (
                   <Input
                     id="card-script_url"
                     type="url"
                     placeholder="https://exemplo.com/script..."
                     value={cardFormData.script_url}
+                    autoFocus={editingScript}
                     onChange={(e) => setCardFormData({ ...cardFormData, script_url: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && cardFormData.script_url.trim()) {
+                        e.preventDefault();
+                        setEditingScript(false);
+                      }
+                    }}
+                    onBlur={() => { if (cardFormData.script_url.trim()) setEditingScript(false); }}
                     disabled={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
                     className="flex-1"
                   />
-                  {cardFormData.script_url &&
-                    !(!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))) && (
-                      <button
-                        type="button"
-                        onClick={() => setCardFormData({ ...cardFormData, script_url: '' })}
-                        className="shrink-0 rounded p-[4px] text-[var(--color-muted-foreground)] hover:bg-[var(--color-destructive)]/10 hover:text-[var(--color-destructive)]"
-                        title="Remover link do script"
-                      >
-                        <XCircle className="h-[16px] w-[16px]" />
-                      </button>
+                ) : (
+                  <div className="flex items-center gap-[6px] rounded-md bg-[var(--color-accent)] px-[10px] py-[6px]">
+                    <ExternalLink className="h-[13px] w-[13px] shrink-0 text-[var(--color-primary)]" />
+                    <a
+                      href={normalizeExternalUrl(cardFormData.script_url)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={cardFormData.script_url}
+                      className="flex-1 truncate text-sm text-[var(--color-primary)] underline underline-offset-2 hover:opacity-75"
+                    >
+                      {cardFormData.script_url}
+                    </a>
+                    {!(!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))) && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setEditingScript(true)}
+                          className="shrink-0 rounded p-[2px] text-[var(--color-muted-foreground)] hover:bg-[var(--color-accent)] hover:text-[var(--color-foreground)]"
+                          title="Editar"
+                        >
+                          <Pencil className="h-[13px] w-[13px]" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setCardFormData({ ...cardFormData, script_url: '' }); setEditingScript(false); }}
+                          className="shrink-0 rounded p-[2px] text-[var(--color-muted-foreground)] hover:bg-[var(--color-destructive)]/10 hover:text-[var(--color-destructive)]"
+                          title="Remover"
+                        >
+                          <Trash2 className="h-[13px] w-[13px]" />
+                        </button>
+                      </>
                     )}
-                </div>
-                {cardFormData.script_url && (
-                  <a
-                    href={normalizeExternalUrl(cardFormData.script_url)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-[4px] text-xs text-[var(--color-primary)] underline underline-offset-2 hover:opacity-75 break-all"
-                  >
-                    <ExternalLink className="h-[11px] w-[11px] shrink-0" />
-                    {cardFormData.script_url}
-                  </a>
+                  </div>
                 )}
               </div>
 
               <div className="border-t border-[var(--color-border)]" />
 
               <div className="space-y-[6px]">
-                <Label>Links adicionais</Label>
+                <div className="flex items-center justify-between gap-[8px]">
+                  <Label>Links adicionais</Label>
+                  {!(!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))) && !showLinkForm && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0 gap-[4px] min-w-[160px] justify-center"
+                      onClick={openAddLink}
+                    >
+                      <Plus className="h-[13px] w-[13px]" />
+                      Adicionar link
+                    </Button>
+                  )}
+                </div>
 
-                {cardLinks.length > 0 && (
+                {cardLinks.length > 0 ? (
                   <div className="space-y-[4px]">
                     {cardLinks.map((link, idx) => (
                       <div key={idx} className="flex items-center gap-[6px] rounded-md bg-[var(--color-accent)] px-[10px] py-[6px]">
@@ -3281,51 +3854,103 @@ export default function SprintDetails() {
                           {link.label.trim() ? link.label : link.url}
                         </a>
                         {!(!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))) && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveCardLink(idx)}
-                            className="shrink-0 rounded p-[2px] text-[var(--color-muted-foreground)] hover:bg-[var(--color-destructive)]/10 hover:text-[var(--color-destructive)]"
-                            title="Remover"
-                          >
-                            <XCircle className="h-[14px] w-[14px]" />
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditLink(idx)}
+                              className="shrink-0 rounded p-[2px] text-[var(--color-muted-foreground)] hover:bg-[var(--color-accent)] hover:text-[var(--color-foreground)]"
+                              title="Editar"
+                            >
+                              <Pencil className="h-[13px] w-[13px]" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveCardLink(idx)}
+                              className="shrink-0 rounded p-[2px] text-[var(--color-muted-foreground)] hover:bg-[var(--color-destructive)]/10 hover:text-[var(--color-destructive)]"
+                              title="Remover"
+                            >
+                              <XCircle className="h-[14px] w-[14px]" />
+                            </button>
+                          </>
                         )}
                       </div>
                     ))}
                   </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--color-muted-foreground)]">
+                    Nenhum link adicionado.
+                  </p>
                 )}
 
-                {!(!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))) && (
-                  <div className="space-y-[6px]">
+                {!(!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))) && showLinkForm && (
+                  <div className="space-y-[6px] rounded-md border border-[var(--color-border)] p-[8px]">
+                    <Input
+                      placeholder="Apelido (opcional)"
+                      value={newLinkLabel}
+                      onChange={(e) => setNewLinkLabel(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') { e.preventDefault(); submitCardLink(); }
+                        else if (e.key === 'Escape') { e.preventDefault(); cancelLinkForm(); }
+                      }}
+                    />
                     <Input
                       type="url"
                       placeholder="URL do link (obrigatório)"
                       value={newLinkUrl}
+                      autoFocus
                       onChange={(e) => setNewLinkUrl(e.target.value)}
-                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddCardLink(); } }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') { e.preventDefault(); submitCardLink(); }
+                        else if (e.key === 'Escape') { e.preventDefault(); cancelLinkForm(); }
+                      }}
                     />
-                    <div className="flex gap-[6px]">
-                      <Input
-                        placeholder="Apelido (opcional)"
-                        value={newLinkLabel}
-                        onChange={(e) => setNewLinkLabel(e.target.value)}
-                        onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddCardLink(); } }}
-                      />
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-[var(--color-muted-foreground)]">
+                        Pressione Enter para {editingLinkIdx !== null ? 'salvar' : 'adicionar'}
+                      </span>
                       <Button
                         type="button"
-                        variant="outline"
+                        variant="ghost"
                         size="sm"
-                        className="shrink-0 gap-[4px]"
-                        disabled={!newLinkUrl.trim()}
-                        onClick={handleAddCardLink}
+                        className="h-[28px] text-[var(--color-muted-foreground)]"
+                        onClick={cancelLinkForm}
                       >
-                        <Plus className="h-[13px] w-[13px]" />
-                        Adicionar link
+                        Cancelar
                       </Button>
                     </div>
                   </div>
                 )}
               </div>
+
+              <div className="border-t border-[var(--color-border)]" />
+
+              {/* MESMO bloco de feedback do ProjectDetails, pelo mesmo
+                  componente. Cards nascem pelas DUAS telas; se o campo só
+                  existisse lá, marcar ou não a opção dependeria de onde a
+                  pessoa clicou em "Novo Card". */}
+              <CardFeedbackSection
+                cardId={editingCard?.id ?? null}
+                marcado={cardFormData.gerar_formulario_feedback}
+                onMarcadoChange={(marcado) =>
+                  setCardFormData({ ...cardFormData, gerar_formulario_feedback: marcado })
+                }
+                disabled={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
+                mostrarCheckbox={!cardEhDeMonitoramento}
+                // Valor SALVO, não o do formulário — ver o mesmo ponto no
+                // ProjectDetails.
+                podeTerLink={cardEhDeMonitoramento || !!editingCard?.gerar_formulario_feedback}
+                onFalhaAoCopiar={(mensagem) => {
+                  setAlertMessage(mensagem);
+                  setAlertDialogOpen(true);
+                }}
+              />
+
+              <div className="border-t border-[var(--color-border)]" />
+
+              <CardAnexosSection
+                cardId={editingCard?.id ?? null}
+                disabled={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
+              />
             </div>
 
             <div className="grid grid-cols-2 gap-[16px]">
@@ -3336,32 +3961,13 @@ export default function SprintDetails() {
                   className="flex h-[40px] w-full rounded-[8px] border border-[var(--color-input)] bg-[var(--color-background)] px-[12px] py-[8px] text-sm ring-offset-[var(--color-background)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-ring)] focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
                   value={cardFormData.area || ''}
                   onChange={(e) => {
-                    const newArea = e.target.value;
-                    setCardFormData({ ...cardFormData, area: newArea });
-                    // Atualizar timeEstimates com os TODOs da área selecionada
-                    const todos = getTodosByArea(newArea);
-                    if (todos.length > 0) {
-                      setTimeEstimates(todos.map(todo => ({
-                        id: todo.id,
-                        label: todo.label,
-                        hours: todo.hours,
-                        isDevelopment: todo.id.includes('desenvolvimento')
-                      })));
-                      // Limpar seleções anteriores
-                      setSelectedTimeItems(new Set());
-                      setSelectedDevelopment(null);
-                    } else {
-                      // Se não houver TODOs para a área, limpar
-                      setTimeEstimates([]);
-                      setSelectedTimeItems(new Set());
-                      setSelectedDevelopment(null);
-                    }
+                    setCardFormData({ ...cardFormData, area: e.target.value });
                   }}
                   required
                   disabled={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
                 >
                   <option value="" disabled hidden>Selecionar área</option>
-                  {CARD_AREAS.map((area) => (
+                  {opcoesDoCampo(CARD_AREAS_ATUAIS, CARD_AREAS_ANTIGAS, cardFormData.area).map((area) => (
                     <option key={area.value} value={area.value}>{area.label}</option>
                   ))}
                 </select>
@@ -3377,7 +3983,7 @@ export default function SprintDetails() {
                   required
                   disabled={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
                 >
-                  {CARD_TYPES.map((tipo) => (
+                  {opcoesDoCampo(CARD_TYPES_ATUAIS, CARD_TYPES_ANTIGOS, cardFormData.tipo).map((tipo) => (
                     <option key={tipo.value} value={tipo.value}>{tipo.label}</option>
                   ))}
                 </select>
@@ -3395,7 +4001,8 @@ export default function SprintDetails() {
                   required
                   disabled={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
                 >
-                  {CARD_PRIORITIES.map((prioridade) => (
+                  <option value="" disabled hidden>Selecionar prioridade</option>
+                  {opcoesDoCampo(CARD_PRIORITIES_ATUAIS, CARD_PRIORITIES_ANTIGAS, cardFormData.prioridade).map((prioridade) => (
                     <option key={prioridade.value} value={prioridade.value}>{prioridade.label}</option>
                   ))}
                 </select>
@@ -3420,18 +4027,10 @@ export default function SprintDetails() {
                       const minutes = String(now.getMinutes()).padStart(2, '0');
                       const dateTimeStr = `${year}-${month}-${day}T${hours}:${minutes}`;
                       setCardFormData(prev => ({ ...prev, status: newStatus, data_inicio: dateTimeStr }));
+                    } else if (newStatus === 'a_desenvolver') {
+                      setCardFormData(prev => ({ ...prev, status: newStatus, data_inicio: '' }));
                     } else {
                       setCardFormData({ ...cardFormData, status: newStatus });
-                    }
-                    // Se mudou para em_desenvolvimento e não tem data_fim mas tem estimativa, sugerir data
-                    if (newStatus === 'em_desenvolvimento' && !cardFormData.data_fim) {
-                      const totalHours = calculateTotalTime();
-                      if (totalHours > 0) {
-                        const suggestedDate = calculateSuggestedEndDate(totalHours);
-                        if (suggestedDate) {
-                          setCardFormData(prev => ({ ...prev, status: newStatus, data_fim: suggestedDate }));
-                        }
-                      }
                     }
                   }}
                   required
@@ -3451,6 +4050,34 @@ export default function SprintDetails() {
               </div>
             </div>
 
+            <CamposNovosCard
+              valores={cardFormData}
+              onChange={(parcial) => setCardFormData((prev) => ({ ...prev, ...parcial }))}
+              exige={exigeCamposNovos(cardFormData.status, !editingCard)}
+              desabilitado={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
+              podeEditarPrazo={hasPermission(user, 'edit_prazo_solicitante')}
+              prazoJaGravado={!!editingCard}
+              piscarFaltantes={!!editingCard}
+              travadas={datasTravadas(editingCard)}
+              acaoDaData={(campo) => (
+                <SolicitarMudancaDeData
+                  card={editingCard}
+                  campo={campo}
+                  onSolicitar={(c) => {
+                    setDueDateRequestCampo(c);
+                    setDueDateRequestOpen(true);
+                  }}
+                />
+              )}
+              erros={{
+                solicitante_id: errosCamposNovos.solicitante_id,
+                contato_id: errosCamposNovos.contato_id,
+                data_inicio_prevista: errosCamposNovos.data_inicio_prevista,
+                data_fim_prevista: errosCamposNovos.data_fim_prevista,
+                prazo_solicitante: errosCamposNovos.prazo_solicitante,
+              }}
+            />
+
             <div className="space-y-[8px]">
               <Label htmlFor="card-responsavel">Responsável</Label>
               <UserSelect
@@ -3460,233 +4087,6 @@ export default function SprintDetails() {
                 disabled={!!(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado'))}
                 placeholder="Selecione um responsável"
               />
-            </div>
-
-            {/* Estimar Complexidade - Menu Recolhível */}
-            <div className="space-y-[8px]">
-              <button
-                type="button"
-                onClick={() => setShowTimeEstimator(!showTimeEstimator)}
-                disabled={!cardFormData.area}
-                className="flex items-center justify-between w-full p-[12px] rounded-[8px] border border-[var(--color-input)] bg-[var(--color-background)] hover:bg-[var(--color-accent)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <div className="flex items-center gap-[8px]">
-                  <Clock className="h-[16px] w-[16px] text-[var(--color-muted-foreground)]" />
-                  <Label className="text-sm font-medium text-[var(--color-foreground)] cursor-pointer">
-                    Estimar Complexidade
-                    {!cardFormData.area && (
-                      <span className="text-xs text-[var(--color-muted-foreground)] font-normal ml-1">
-                        (selecione uma Área)
-                      </span>
-                    )}
-                  </Label>
-                  {calculateTotalTime() > 0 && (
-                    <Badge variant="secondary" className="text-xs">
-                      {calculateTotalTime()}h
-                    </Badge>
-                  )}
-                </div>
-                {showTimeEstimator ? (
-                  <ChevronUp className="h-[16px] w-[16px] text-[var(--color-muted-foreground)]" />
-                ) : (
-                  <ChevronDown className="h-[16px] w-[16px] text-[var(--color-muted-foreground)]" />
-                )}
-              </button>
-
-              {showTimeEstimator && (
-                <div className="p-[16px] rounded-[8px] border border-[var(--color-border)] bg-[var(--color-muted)]/30 space-y-[16px]">
-                  <div className="space-y-[8px]">
-                    <p className="text-sm font-medium text-[var(--color-foreground)]">
-                      Estimar Tempo de Desenvolvimento
-                    </p>
-                    {timeEstimates.map((item) => {
-                      const isSelected = item.isDevelopment 
-                        ? selectedDevelopment === item.id 
-                        : selectedTimeItems.has(item.id);
-                      
-                      return (
-                        <div
-                          key={item.id}
-                          className="flex items-center justify-between p-[12px] rounded-[8px] border border-[var(--color-input)] bg-[var(--color-background)]"
-                        >
-                          <span className="text-sm text-[var(--color-foreground)] flex-1">
-                            {item.label}
-                          </span>
-                          <div className="flex items-center gap-[8px]">
-                            {editingTimeItemId === item.id ? (
-                              <div className="flex items-center gap-[4px]">
-                                <Input
-                                  type="number"
-                                  value={editTimeValue}
-                                  onChange={(e) => setEditTimeValue(e.target.value)}
-                                  onBlur={() => saveEditedTime(item.id)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      saveEditedTime(item.id);
-                                    } else if (e.key === 'Escape') {
-                                      cancelEditingTime();
-                                    }
-                                  }}
-                                  min="0"
-                                  className="w-[60px] h-[32px] text-center text-sm"
-                                  autoFocus
-                                />
-                                <span className="text-sm text-[var(--color-foreground)]">h</span>
-                              </div>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => toggleTimeItem(item.id)}
-                                  className={`flex items-center justify-center w-[48px] h-[32px] rounded-[6px] border-2 transition-all ${
-                                    isSelected
-                                      ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10 text-[var(--color-primary)] font-bold'
-                                      : 'border-[var(--color-input)] bg-[var(--color-background)] hover:border-[var(--color-primary)]/50 text-[var(--color-muted-foreground)]'
-                                  }`}
-                                >
-                                  <span className="text-sm">
-                                    {item.hours}h
-                                  </span>
-                                </button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon"
-                                  onClick={() => startEditingTime(item.id, item.hours)}
-                                  className="h-[32px] w-[32px]"
-                                >
-                                  <Pencil className="h-[14px] w-[14px] text-[var(--color-muted-foreground)]" />
-                                </Button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Tempo Personalizado */}
-                  <div className="space-y-[8px] pt-[8px] border-t border-[var(--color-border)]">
-                    <p className="text-sm font-medium text-[var(--color-foreground)]">
-                      Tempo Personalizado
-                    </p>
-                    <div className="flex gap-[8px]">
-                      <Input
-                        type="text"
-                        placeholder="Descrição"
-                        value={customTimeLabel}
-                        onChange={(e) => setCustomTimeLabel(e.target.value)}
-                        className="flex-1"
-                      />
-                      <Input
-                        type="number"
-                        placeholder="Horas"
-                        value={customTimeHours}
-                        onChange={(e) => setCustomTimeHours(e.target.value)}
-                        min="0"
-                        className="w-[100px]"
-                      />
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon"
-                        onClick={addCustomTime}
-                        disabled={!customTimeHours || !customTimeLabel}
-                        className="flex-shrink-0"
-                      >
-                        <Plus className="h-[16px] w-[16px]" />
-                      </Button>
-                    </div>
-                    {customTimeItems.length > 0 && (
-                      <div className="space-y-[8px] mt-[8px]">
-                        {customTimeItems.map((item) => (
-                          <div
-                            key={item.id}
-                            className="flex items-center justify-between p-[12px] rounded-[8px] border border-[var(--color-input)] bg-[var(--color-background)]"
-                          >
-                            <div className="flex items-center gap-[8px] flex-1">
-                              <span className="text-sm text-[var(--color-foreground)]">
-                                {item.label}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-[8px]">
-                              {editingTimeItemId === item.id ? (
-                                <div className="flex items-center gap-[4px]">
-                                  <Input
-                                    type="number"
-                                    value={editTimeValue}
-                                    onChange={(e) => setEditTimeValue(e.target.value)}
-                                    onBlur={() => saveEditedTime(item.id)}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter') {
-                                        saveEditedTime(item.id);
-                                      } else if (e.key === 'Escape') {
-                                        cancelEditingTime();
-                                      }
-                                    }}
-                                    min="0"
-                                    className="w-[60px] h-[32px] text-center text-sm"
-                                    autoFocus
-                                  />
-                                  <span className="text-sm text-[var(--color-foreground)]">h</span>
-                                </div>
-                              ) : (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleTimeItem(item.id)}
-                                    className={`flex items-center justify-center w-[48px] h-[32px] rounded-[6px] border-2 transition-all ${
-                                      selectedTimeItems.has(item.id)
-                                        ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10 text-[var(--color-primary)] font-bold'
-                                        : 'border-[var(--color-input)] bg-[var(--color-background)] hover:border-[var(--color-primary)]/50 text-[var(--color-muted-foreground)]'
-                                    }`}
-                                  >
-                                    <span className="text-sm">
-                                      {item.hours}h
-                                    </span>
-                                  </button>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={() => startEditingTime(item.id, item.hours)}
-                                    className="h-[32px] w-[32px]"
-                                  >
-                                    <Pencil className="h-[14px] w-[14px] text-[var(--color-muted-foreground)]" />
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={() => removeCustomTime(item.id)}
-                                    className="h-[32px] w-[32px]"
-                                  >
-                                    <Trash2 className="h-[14px] w-[14px] text-red-500" />
-                                  </Button>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Total */}
-                  {calculateTotalTime() > 0 && (
-                    <div className="pt-[8px] border-t border-[var(--color-border)]">
-                      <div className="flex items-center justify-between">
-                        <span className="text-sm font-semibold text-[var(--color-foreground)]">
-                          Tempo Total Estimado:
-                        </span>
-                        <span className="text-lg font-bold text-[var(--color-primary)]">
-                          {calculateTotalTime()} horas
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
 
             <div className="grid grid-cols-2 gap-[16px]">
@@ -3704,63 +4104,53 @@ export default function SprintDetails() {
               </div>
 
               <div className="space-y-[8px]">
-                <Label htmlFor="card-data_fim">Data e Hora de Entrega</Label>
+                <Label htmlFor="card-data_fim">Prazo de Entrega</Label>
                 <DateTimePicker
                   id="card-data_fim"
                   value={cardFormData.data_fim}
                   onChange={(e) => {
                     const newDataFim = e.target.value;
-                    // Se não tem data_inicio, preencher automaticamente com data/hora atual
-                    let newDataInicio = cardFormData.data_inicio;
-                    if (!newDataInicio) {
-                      const now = new Date();
-                      const year = now.getFullYear();
-                      const month = String(now.getMonth() + 1).padStart(2, '0');
-                      const day = String(now.getDate()).padStart(2, '0');
-                      const hours = String(now.getHours()).padStart(2, '0');
-                      const minutes = String(now.getMinutes()).padStart(2, '0');
-                      newDataInicio = `${year}-${month}-${day}T${hours}:${minutes}`;
-                    }
-                    setCardFormData({ ...cardFormData, data_fim: newDataFim, data_inicio: newDataInicio });
+                    setCardFormData({ ...cardFormData, data_fim: newDataFim });
                   }}
-                  disabled={Boolean(
-                    editingCard && 
-                    editingCard.status === 'em_desenvolvimento' && 
-                    user?.role !== 'admin' && 
-                    user?.role !== 'supervisor'
-                  )}
-                  suggestedDate={(() => {
-                    const totalHours = calculateTotalTime();
-                    if (totalHours > 0) {
-                      return calculateSuggestedEndDate(totalHours);
-                    }
-                    return undefined;
-                  })()}
+                  disabled={datasTravadas(editingCard).includes('data_fim')}
                 />
-                {editingCard?.responsavel && String(editingCard.responsavel) === String(user?.id) && editingCard?.data_fim && (
-                  <div className="flex items-center justify-end">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="h-[40px] px-[16px] text-sm"
-                      onClick={() => setDueDateRequestOpen(true)}
-                    >
-                      Solicitar mudança de data
-                    </Button>
-                  </div>
-                )}
+                <SituacaoDoPrazo card={editingCard} />
+                <SolicitarMudancaDeData
+                  card={editingCard}
+                  campo="data_fim"
+                  onSolicitar={(c) => {
+                    setDueDateRequestCampo(c);
+                    setDueDateRequestOpen(true);
+                  }}
+                />
                 {cardFormData.status === 'em_desenvolvimento' && (
                   <p className="text-xs text-[var(--color-muted-foreground)]">
                     * Obrigatório para cards em desenvolvimento (sugerida baseada na estimativa de complexidade)
-                    {editingCard && editingCard.status === 'em_desenvolvimento' && user?.role !== 'admin' && user?.role !== 'supervisor' && (
-                      <span className="block mt-1 text-[var(--color-destructive)]">
-                        Apenas administradores e supervisores podem alterar a data de entrega de cards em desenvolvimento.
-                      </span>
-                    )}
+                    
                   </p>
                 )}
               </div>
             </div>
+
+            {editingCard?.finalizado_em && (
+              <div className="rounded-[8px] border border-[var(--color-border)] bg-[var(--color-card)]/40 p-[16px] space-y-[8px]">
+                <h4 className="text-sm font-semibold text-[var(--color-foreground)]">Tempo em desenvolvimento</h4>
+                <div className="grid grid-cols-3 gap-[16px] text-sm">
+                  <div>
+                    <span className="text-xs text-[var(--color-muted-foreground)]">Dias corridos</span>
+                    <p className="font-medium">{editingCard.dias_corridos_desenvolvimento ?? '—'}</p>
+                  </div>
+                  <div>
+                    <span className="text-xs text-[var(--color-muted-foreground)]">Dias úteis</span>
+                    <p className="font-medium">{editingCard.dias_uteis_desenvolvimento ?? '—'}</p>
+                  </div>
+                  <div>
+                    <span className="text-xs text-[var(--color-muted-foreground)]">Horas úteis</span>
+                    <p className="font-medium">{editingCard.horas_uteis_desenvolvimento ?? '—'}</p>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {cardFormError && (
               <div className="p-[8px] text-sm text-[var(--color-destructive)] bg-red-50 border border-red-200 rounded-[8px]">
@@ -3772,12 +4162,48 @@ export default function SprintDetails() {
               open={dueDateRequestOpen}
               onOpenChange={setDueDateRequestOpen}
               preselectedCardId={editingCard?.id || null}
+              preselectedCampo={dueDateRequestCampo}
               onCreated={() => {
-                void loadData();
+                void loadData({ force: true });
+                // O pedido de quem aprova já muda a data: o formulário aberto ficaria
+                // com o valor antigo, e salvá-lo bateria na trava. Reabre-se pelo card.
+                closeCardDialog();
               }}
             />
 
+            <HistoricoSprints cardId={editingCard?.id} />
+
             <DialogFooter>
+              {/* Card fechado: o pedido de REABERTURA fica ao lado do "Fechar",
+                  que é o único outro botão que sobra no rodapé de um card
+                  encerrado. Solto no meio do formulário ele passava
+                  despercebido — é a ação principal disponível ali. */}
+              {['finalizado', 'inviabilizado'].includes(editingCard?.status ?? '') &&
+                (String(editingCard?.responsavel ?? '') === String(user?.id) ||
+                  hasPermission(user, 'manage_others_cards') ||
+                  hasPermission(user, 'approve_card_reopen')) && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    // Some com o card e põe a solicitação no lugar dele — um
+                    // por vez, sem empilhar. Levantar `reopenRequestOpen` basta:
+                    // o diálogo do card é `cardDialogOpen && !reopenRequestOpen`
+                    // (ver o comentário lá), então o card se esconde agora e
+                    // volta sozinho quando a solicitação fechar. NÃO chamamos
+                    // `closeCardDialog()` de propósito: aquele navega para fora
+                    // do card, e daí não haveria para onde voltar.
+                    //
+                    // Passa o CARD INTEIRO, não o id: é o que faz a solicitação
+                    // abrir sem nenhuma requisição. A guarda acima já garante
+                    // `editingCard` não-nulo (status vazio não é card fechado).
+                    setReopenCard(editingCard);
+                    setReopenRequestOpen(true);
+                  }}
+                >
+                  Solicitar reabertura
+                </Button>
+              )}
               <Button type="button" variant="outline" onClick={closeCardDialog}>
                 {(editingCard && (editingCard.status === 'finalizado' || editingCard.status === 'inviabilizado')) || (editingCard && isCardFromFinishedSprint(editingCard)) ? 'Fechar' : 'Cancelar'}
               </Button>
@@ -3983,6 +4409,34 @@ export default function SprintDetails() {
       </Dialog>
 
       {/* Alert Dialog */}
+      {/* Fluxos do arrasto na visão "Por status" */}
+      <PendenciaModal
+        isOpen={fluxoDoArrasto?.tipo === 'pendencia'}
+        onClose={() => setFluxoDoArrasto(null)}
+        onConfirm={confirmarFluxoDoArrasto}
+        cardName={fluxoDoArrasto?.card.nome ?? ''}
+      />
+      <PendenciaModal
+        isOpen={fluxoDoArrasto?.tipo === 'inviabilizar'}
+        onClose={() => setFluxoDoArrasto(null)}
+        onConfirm={confirmarFluxoDoArrasto}
+        cardName={fluxoDoArrasto?.card.nome ?? ''}
+        textos={{
+          titulo: 'Motivo da Inviabilização',
+          descricao: (nome) => `Descreva por que o card "${nome}" está sendo movido para "Inviabilizado".`,
+          placeholder: 'Descreva o motivo da inviabilização...',
+          obrigatorio: 'O motivo da inviabilização é obrigatório.',
+          erroAoSalvar: 'Erro ao inviabilizar o card. Tente novamente.',
+        }}
+      />
+      <ConclusaoModal
+        isOpen={fluxoDoArrasto?.tipo === 'concluir'}
+        onClose={() => setFluxoDoArrasto(null)}
+        onConfirm={() => void confirmarFluxoDoArrasto()}
+        card={fluxoDoArrasto?.tipo === 'concluir' ? fluxoDoArrasto.card : undefined}
+        cardName={fluxoDoArrasto?.card.nome}
+      />
+
       <Dialog open={alertDialogOpen} onOpenChange={setAlertDialogOpen}>
         <DialogContent onClose={() => {
           setAlertDialogOpen(false);
@@ -4010,12 +4464,45 @@ export default function SprintDetails() {
       </Dialog>
 
       {/* Card Logs Modal */}
+      {/* Retrato de um card numa sprint que ele já deixou (RF9). */}
+      <VerCardModal aberto={!!retrato} card={retrato} onClose={() => setRetrato(null)} />
+
       <CardLogsModal
         cardId={editingCard?.id || null}
         isOpen={logsModalOpen}
         onClose={() => setLogsModalOpen(false)}
         refreshTrigger={logsRefreshTrigger}
       />
+
+      {/* Fica FORA do diálogo do card de propósito: renderizado dentro dele, o
+          modal empilhava por cima em vez de substituí-lo, e desmontaria junto
+          quando o card fechasse — o que impediria justamente o vai-e-volta
+          entre os dois. `reopenCard` serve a duas coisas: é o próprio card
+          sobre o qual a solicitação é feita (por isso o modal abre sem baixar
+          nada) e o sinal de que existe um card para reabrir atrás. */}
+      <RequestCardReopenModal
+        open={reopenRequestOpen}
+        onOpenChange={(aberto) => {
+          setReopenRequestOpen(aberto);
+          if (!aberto) setReopenCard(null);
+        }}
+        card={reopenCard}
+        onCreated={() => {
+          void loadData({ force: true });
+        }}
+      />
+
+      <QuickCreateCardModal isOpen={quickCreateOpen} onClose={() => setQuickCreateOpen(false)} />
+
+      {compartilharOpen && sprint && (
+        <CompartilharSetoresDialog
+          recurso="sprints"
+          itemId={sprint.id}
+          itemNome={sprint.nome}
+          open={compartilharOpen}
+          onOpenChange={setCompartilharOpen}
+        />
+      )}
     </div>
   );
 }

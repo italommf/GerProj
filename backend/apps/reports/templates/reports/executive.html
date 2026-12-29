@@ -1,0 +1,58 @@
+{% extends 'reports/base.html' %}
+
+{% block content %}
+  <div class="section">
+    <div class="kpi-grid" style="grid-template-columns: repeat(3, 1fr);">
+      <div class="kpi-card">
+        <div class="kpi-label">Cards entregues</div>
+        <div class="kpi-value">{{ total_delivered }}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">On-time %</div>
+        <div class="kpi-value" style="color: #14532d;">{% if on_time_pct is not None %}{{ on_time_pct }}%{% else %}—{% endif %}</div>
+        <div class="kpi-sub">{{ on_time }} no prazo · {{ late_total }} atrasados</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Tempo médio (dias corridos)</div>
+        <div class="kpi-value" style="color: var(--primary);">{% if avg_cycle %}{{ avg_cycle }}{% else %}—{% endif %}</div>
+        {% if dev_time_count %}<div class="kpi-sub">{{ dev_time_count }} card(s)</div>{% endif %}
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Tempo médio (dias úteis)</div>
+        <div class="kpi-value">{% if avg_dias_uteis is not None %}{{ avg_dias_uteis }}<span style="font-size: 11pt; color: var(--muted);">d</span>{% else %}—{% endif %}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Tempo médio (horas úteis)</div>
+        <div class="kpi-value">{% if avg_horas_uteis %}{{ avg_horas_uteis }}{% else %}—{% endif %}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Projetos ativos</div>
+        <div class="kpi-value">{{ active_projects }}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Em aberto atrasados</div>
+        <div class="kpi-value" style="color: #991b1b;">{{ open_late }}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Sprint ativa</div>
+        <div class="kpi-value" style="font-size: 14pt;">{% if active_sprint %}{{ active_sprint.nome }}{% else %}—{% endif %}</div>
+        {% if active_sprint %}<div class="kpi-sub">{{ active_sprint.duracao_dias }} dias</div>{% endif %}
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Chamados respondidos</div>
+        <div class="kpi-value">{{ support_resolved }}</div>
+        <div class="kpi-sub">suporte resolvido</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Alterações de prazo de entrega</div>
+        <div class="kpi-value" style="color: #92400e;">{{ date_changes_approved }}</div>
+        <div class="kpi-sub">solicitações aprovadas</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Projetos propostos</div>
+        <div class="kpi-value" style="color: var(--primary);">{{ projects_proposed }}</div>
+        <div class="kpi-sub">sugestões abertas</div>
+      </div>
+    </div>
+  </div>
+{% endblock %}

@@ -7,11 +7,15 @@ export const ROUTES = {
   cadastro: '/cadastro',
   recuperarConta: '/recuperar-conta',
   painel: '/painel',
-  /** Lista de sprints (segmento singular, como pedido) */
+  /** Entrada do menu Sprints → redireciona para a sprint em andamento */
   sprint: '/sprint',
+  /** Lista completa de sprints (antiga rota `/sprint`) */
+  sprintGerenciar: '/sprint/gerenciar',
   sprintPorId: (sprintId: string) => `/sprint/${sprintId}`,
   sprintCard: (sprintId: string, cardId: string) => `/sprint/${sprintId}/card/${cardId}`,
   projetos: '/projetos',
+  cards: '/cards',
+  capacidade: '/capacidade',
   projeto: (projectId: string) => `/projeto/${projectId}`,
   projetoCard: (projectId: string, cardId: string) => `/projeto/${projectId}/card/${cardId}`,
   prioridades: '/prioridades',
@@ -21,16 +25,21 @@ export const ROUTES = {
   relatorios: '/relatorios',
   suporte: '/suporte',
   diaGeek: '/dia-geek',
+  score: '/score',
   configuracoes: '/configuracoes',
+  perfil: '/perfil',
 } as const;
 
 /** Item ativo no menu lateral (rota exata ou detalhe sob o mesmo prefixo). */
 export function isNavRouteActive(navPath: string, pathname: string): boolean {
-  if (navPath === ROUTES.projetos) {
-    return pathname === ROUTES.projetos || pathname.startsWith('/projeto/');
-  }
   if (navPath === ROUTES.sprint) {
-    return pathname === ROUTES.sprint || pathname.startsWith('/sprint/');
+    // O projeto aberto vive dentro da Sprint (PRD RF9): a tela de Projetos saiu do menu.
+    return (
+      pathname === ROUTES.sprint
+      || pathname === ROUTES.sprintGerenciar
+      || pathname.startsWith('/sprint/')
+      || pathname.startsWith('/projeto/')
+    );
   }
   if (navPath === ROUTES.metricas) {
     return pathname === ROUTES.metricas || pathname.startsWith(`${ROUTES.metricas}/`);

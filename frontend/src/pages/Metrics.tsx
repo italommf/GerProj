@@ -1,14 +1,20 @@
 import { useEffect, useState, useMemo, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
+import { FilterSelect } from '@/components/ui/filter-select';
 import { Button } from '@/components/ui/button';
+import { MetricasSuporte } from '@/components/MetricasSuporte';
+import { IndicadoresDoPrd } from '@/components/IndicadoresDoPrd';
+import { FiltrosDasMetricas } from '@/components/FiltrosDasMetricas';
+import { filtrarCardsDasMetricas, type FiltrosDeIndicadores } from '@/lib/indicadores';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { DateTimePicker } from '@/components/ui/datetime-picker';
-import { UserSelect } from '@/components/ui/user-select';
+import { UserSelect, getRoleColor } from '@/components/ui/user-select';
 import {
   Dialog,
   DialogContent,
@@ -17,23 +23,48 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { BarChart3, Trophy, Flame, Target, Loader2, FolderKanban, ChevronDown, ChevronRight, Search } from 'lucide-react';
+import { BarChart3, Trophy, Flame, Target, Loader2, FolderKanban, ChevronDown, ChevronRight, Search, Timer, Gauge, Layers } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Cell } from 'recharts';
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart';
 import {
   cardService,
-  type Card as CardType,
+  type Card as FullCardType,
+  type CardForMetrics,
   CARD_AREAS,
   CARD_TYPES,
   CARD_PRIORITIES,
   CARD_STATUSES,
 } from '@/services/cardService';
 import { sprintService, type Sprint } from '@/services/sprintService';
-import { userService, type User } from '@/services/userService';
+import { userService, participaDoTrabalho, type User } from '@/services/userService';
 import { projectService, type Project } from '@/services/projectService';
 import { useAuth } from '@/context/AuthContext';
 import { cn } from '@/lib/utils';
 import { ROUTES } from '@/routes';
+import { cachedFetch, METRICS_BUNDLE_CACHE_KEY } from '@/lib/cachedFetch';
+import { TelaComCarregamento } from '@/components/TelaComCarregamento';
+import { entregueNoPrazo } from '@/lib/prazoDoCard';
+import { chaveDoMes, resumirPontualidade, rotuloDoMes, type ItemPontualidade } from '@/lib/pontualidade';
+import { sprintsDoProjeto } from '@/lib/projetoSprint';
+import { GraficoPontualidade } from '@/components/GraficoPontualidade';
+import { NumeroCrescente } from '@/components/NumeroCrescente';
+
+/** Alias usado em todo o módulo. Slim para todos os cálculos de métricas
+ * (sem nested), com campos suficientes para o modal de drill-down. */
+type CardType = CardForMetrics;
+
+/** TTL do cache SWR: 60s. */
+const METRICS_CACHE_TTL_MS = 60_000;
+/** Chave versionada, compartilhada com quem invalida (ver `lib/cachedFetch`).
+ * O bundle guardado inclui `users`, que agora carrega `participa_do_trabalho`
+ * — daí a versão ter subido junto com o campo. */
+const METRICS_CACHE_KEY = METRICS_BUNDLE_CACHE_KEY;
+type MetricsBundle = {
+  cards: CardForMetrics[];
+  sprints: Sprint[];
+  users: User[];
+  projects: Project[];
+};
 
 const CLOSED_STATUS = 'finalizado';
 
@@ -129,17 +160,19 @@ function normalizeProjectName(value?: string | null): string {
     .trim();
 }
 
+/** Compatibilidade: usado em alguns lugares antigos. Preferir `is_system` do
+ * backend quando dispon\u00edvel (mais robusto a renomea\u00e7\u00f5es). */
 function isSpecialProjectName(value?: string | null): boolean {
   const n = normalizeProjectName(value);
   return n === 'suporte' || n === 'sugestoes' || n === 'projetos descartados';
 }
 
-/** ID da sprint do card para filtros (string), mesmo se `sprints` no cliente não tiver essa entrada. */
+/** ID da sprint do card. Lê o campo denormalizado `sprint` do CardForMetrics
+ * (que vem direto do projeto_detail no backend) com fallback para o lookup
+ * de projects no client. */
 function resolveCardSprintId(card: CardType, projects: Project[]): string | null {
-  const fromNested =
-    card.projeto_detail?.sprint_detail?.id ?? card.projeto_detail?.sprint;
-  if (fromNested != null && String(fromNested).trim() !== '') {
-    return String(fromNested);
+  if (card.sprint != null && String(card.sprint).trim() !== '') {
+    return String(card.sprint);
   }
   const p = projects.find((pr) => String(pr.id) === String(card.projeto));
   if (p?.sprint != null && String(p.sprint).trim() !== '') {
@@ -148,12 +181,19 @@ function resolveCardSprintId(card: CardType, projects: Project[]): string | null
   return null;
 }
 
-/** Quando o card foi de fato entregue (finalizado): finalizado_em ou, em último caso, updated_at. */
+/** Quando o card foi de fato entregue. SEMPRE `finalizado_em` — a data e hora
+ * em que o usuário arrastou o card para "Concluído". NÃO usar `updated_at`
+ * como fallback (edições posteriores ao card mascarariam a data real). */
 function getCardDeliveryDate(card: CardType): Date | null {
-  const raw = card.finalizado_em || card.updated_at;
-  if (!raw) return null;
-  const d = new Date(raw);
+  if (!card.finalizado_em) return null;
+  const d = new Date(card.finalizado_em);
   return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** True se o projeto do card é "sistêmico" (Suporte / Sugestões / Descartados).
+ * Usa a flag denormalizada `projeto_is_system` que vem direto do endpoint slim. */
+function isSystemProject(card: CardType): boolean {
+  return card.projeto_is_system === true;
 }
 
 function formatConsistencyDateTime(value?: string | null): string {
@@ -216,14 +256,14 @@ function MetricsDeliveredCardRow({
       <button
         type="button"
         className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-card)] p-3 text-left text-sm transition-colors hover:bg-[var(--color-accent)]"
-        onClick={() => void onSelect(card.id)}
+        onClick={() => void onSelect(String(card.id))}
       >
         <div className="flex flex-wrap items-start justify-between gap-2">
           <span className="font-medium text-[var(--color-foreground)]">{card.nome}</span>
           {badge}
         </div>
-        {card.projeto_detail?.nome && (
-          <p className="mt-1 text-xs text-[var(--color-muted-foreground)]">Projeto: {card.projeto_detail.nome}</p>
+        {card.projeto_nome && (
+          <p className="mt-1 text-xs text-[var(--color-muted-foreground)]">Projeto: {card.projeto_nome}</p>
         )}
         <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-xs sm:grid-cols-4">
           <div>
@@ -258,18 +298,38 @@ function MetricsDeliveredCardRow({
 
 export default function Metrics() {
   const { user: authUser } = useAuth();
-  const isSupervisor = authUser?.role === 'supervisor' || authUser?.role === 'admin';
 
-  const [cards, setCards] = useState<CardType[]>([]);
+  // Tudo o que veio do servidor. `cards` (logo abaixo) é o recorte dos filtros do topo: a
+  // página inteira lê dele, então um filtro vale para todo gráfico, sem cada um refazer o seu.
+  const [todosOsCards, setCards] = useState<CardType[]>([]);
+  const [filtrosGlobais, setFiltrosGlobais] = useState<FiltrosDeIndicadores>({});
   const [sprints, setSprints] = useState<Sprint[]>([]);
+  /** Lista COMPLETA de pessoas — inclusive quem não participa mais do
+   * trabalho. É de propósito: métrica é dado histórico. Quem entregou cards e
+   * depois virou Visitante continua precisando de nome, cargo e foto no
+   * ranking daquele período; sumir com a pessoa falsearia o número já
+   * produzido. Para montar listas de "quem trabalha" use `usuariosDoTrabalho`
+   * (derivado logo abaixo), nunca este estado. */
   const [users, setUsers] = useState<User[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
+  const cards = useMemo(
+    () => filtrarCardsDasMetricas(todosOsCards, filtrosGlobais, (c) => resolveCardSprintId(c, projects)),
+    [todosOsCards, filtrosGlobais, projects],
+  );
+  const mudarFiltro = (chave: keyof FiltrosDeIndicadores, valor: string) =>
+    setFiltrosGlobais((f) => ({ ...f, [chave]: valor }));
+  // A sprint e o tipo dos gráficos antigos agora são os do topo.
+  const cardsSprintFilter = filtrosGlobais.sprint ?? '';
+  const cardsTypeFilter = filtrosGlobais.tipo ?? '';
+  // Tab interna da página de Métricas. Abre em "Suporte" quando ?tab=suporte
+  // (usado pelo botão "Métricas do suporte" na página de Suporte).
+  const [activeMetricsTab, setActiveMetricsTab] = useState<'projetos_cards' | 'suporte'>(
+    () => (new URLSearchParams(window.location.search).get('tab') === 'suporte' ? 'suporte' : 'projetos_cards'),
+  );
 
-  const [cardsSprintFilter, setCardsSprintFilter] = useState<string>('');
-  const [cardsTypeFilter, setCardsTypeFilter] = useState<string>('');
   const [leaderboardScope, setLeaderboardScope] = useState<'sprint' | 'year' | 'month' | 'interval' | 'users'>('year');
-  const [leaderboardSprint, setLeaderboardSprint] = useState<string>('');
+  const [leaderboardSprintLocal, setLeaderboardSprint] = useState<string>('');
   const [leaderboardYear, setLeaderboardYear] = useState<number>(new Date().getFullYear());
   const [leaderboardMonth, setLeaderboardMonth] = useState<number>(new Date().getMonth() + 1);
   const [leaderboardMonthYear, setLeaderboardMonthYear] = useState<number>(new Date().getFullYear());
@@ -307,13 +367,33 @@ export default function Metrics() {
   const navigate = useNavigate();
   const [onTimeListModalUserId, setOnTimeListModalUserId] = useState<string | null>(null);
   const [onTimeListTab, setOnTimeListTab] = useState<'onTime' | 'late'>('onTime');
+  // Modal compartilhado entre os 3 gráficos de barras (Cards por Usuário,
+  // Leaderboard, Cycle Time). Clique na barra → mostra a lista de cards do
+  // usuário, já filtrada pelo escopo daquele gráfico, com tabs "No prazo" e
+  // "Fora do prazo" iguais às do modal de Consistência.
+  const [chartCardsModal, setChartCardsModal] = useState<{
+    title: string;
+    description: string;
+    onTimeCards: CardType[];
+    lateCards: CardType[];
+  } | null>(null);
+  const [chartCardsTab, setChartCardsTab] = useState<'onTime' | 'late'>('onTime');
+
+  /** Agrupamento do gráfico de % no prazo: por sprint ou por mês de entrega. */
+  const [pontualidadePor, setPontualidadePor] = useState<'sprint' | 'mes'>('sprint');
   const [onTimeViewCardOpen, setOnTimeViewCardOpen] = useState(false);
   const [onTimeViewCardLoading, setOnTimeViewCardLoading] = useState(false);
-  const [onTimeViewSelectedCard, setOnTimeViewSelectedCard] = useState<CardType | null>(null);
+  // Recebe o Card COMPLETO (FullCardType) vindo de cardService.getById ao
+  // clicar num card específico no modal. O slim CardForMetrics não tem
+  // descricao, links, complexidade etc. — necessários no editor.
+  const [onTimeViewSelectedCard, setOnTimeViewSelectedCard] = useState<FullCardType | null>(null);
   const [onTimeViewCardForm, setOnTimeViewCardForm] = useState(() => ({ ...EMPTY_METRICS_CARD_FORM }));
 
   const [onTimeScope, setOnTimeScope] = useState<'sprint' | 'year' | 'month' | 'interval' | 'users'>('year');
-  const [onTimeSprint, setOnTimeSprint] = useState<string>('');
+  const [onTimeSprintLocal, setOnTimeSprint] = useState<string>('');
+  // Com sprint nos filtros do topo, o escopo "por sprint" do ranking e da consistência é ela.
+  const leaderboardSprint = filtrosGlobais.sprint || leaderboardSprintLocal;
+  const onTimeSprint = filtrosGlobais.sprint || onTimeSprintLocal;
   const [onTimeYear, setOnTimeYear] = useState<number>(new Date().getFullYear());
   const [onTimeMonth, setOnTimeMonth] = useState<number>(new Date().getMonth() + 1);
   const [onTimeMonthYear, setOnTimeMonthYear] = useState<number>(new Date().getFullYear());
@@ -332,34 +412,88 @@ export default function Metrics() {
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+
+    const applyBundle = (bundle: MetricsBundle) => {
+      if (cancelled) return;
+      setCards(bundle.cards);
+      setSprints(
+        [...bundle.sprints].sort(
+          (a, b) => new Date(b.data_inicio).getTime() - new Date(a.data_inicio).getTime(),
+        ),
+      );
+      setUsers(bundle.users);
+      setProjects(bundle.projects);
+      if (bundle.sprints.length && !leaderboardSprint) setLeaderboardSprint(bundle.sprints[0].id);
+      if (bundle.sprints.length && !onTimeSprint) setOnTimeSprint(bundle.sprints[0].id);
+    };
+
+    const fetchAll = async (): Promise<MetricsBundle> => {
+      const [cardsRes, sprintsRes, usersRes, projectsRes] = await Promise.all([
+        cardService.getForMetrics(),
+        sprintService.getAll(),
+        // Lista COMPLETA de propósito (ver o estado `users`): métricas cruzam
+        // pessoas com cards ANTIGOS, e quem entregou no passado precisa
+        // continuar identificável mesmo sem acesso hoje. O recorte de "quem
+        // trabalha" é feito no cliente, por permissão, em `usuariosDoTrabalho`.
+        userService.getAll(),
+        // Com os arquivados: o que se arquiva hoje não some das sprints passadas.
+        // Quem decide é `projeto_arquivado` do card, que é o da sprint dele.
+        projectService.getAllComArquivados(),
+      ]);
+      return { cards: cardsRes, sprints: sprintsRes, users: usersRes, projects: projectsRes };
+    };
+
+    // SWR: se há cache (mesmo stale), pinta a tela imediatamente. Se não há,
+    // mantém spinner. Em paralelo, sempre revalida em background.
+    const { cached, fresh, revalidate } = cachedFetch<MetricsBundle>(
+      METRICS_CACHE_KEY,
+      fetchAll,
+      METRICS_CACHE_TTL_MS,
+    );
+
+    if (cached) {
+      applyBundle(cached);
+      setLoading(false);
+    } else {
       setLoading(true);
-      try {
-        const [cardsRes, sprintsRes, usersRes, projectsRes] = await Promise.all([
-          cardService.getAll(),
-          sprintService.getAll(),
-          userService.getAll(),
-          projectService.getAll(),
-        ]);
-        if (!cancelled) {
-          setCards(cardsRes);
-          setSprints(sprintsRes.sort((a, b) => new Date(b.data_inicio).getTime() - new Date(a.data_inicio).getTime()));
-          setUsers(usersRes);
-          setProjects(projectsRes);
-          if (sprintsRes.length && !leaderboardSprint) setLeaderboardSprint(sprintsRes[0].id);
-          if (sprintsRes.length && !onTimeSprint) setOnTimeSprint(sprintsRes[0].id);
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => { cancelled = true; };
+    }
+
+    if (!fresh && revalidate) {
+      revalidate
+        .then((bundle) => {
+          if (cancelled) return;
+          applyBundle(bundle);
+        })
+        .catch(() => {
+          // Falha de rede: mantém o cache antigo se houver, senão libera spinner.
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  /** Quem participa do trabalho (tem o piso de leitura `view_content`).
+   *
+   * Usado onde a lista de PESSOAS é a origem da informação — ranking com
+   * zerados, seletores de "por usuários", "selecionar todos". Nesses lugares
+   * quem não trabalha só polui: nunca terá card, então entra sempre com 0 e
+   * empurra o resto do gráfico para baixo.
+   *
+   * NÃO é usado onde a lista nasce dos CARDS (entregas já realizadas, cycle
+   * time, tabela de no-prazo, o responsável exibido no modal): ali a pessoa só
+   * aparece porque produziu aquele dado, e esconder resultado já produzido
+   * seria falsear a métrica. */
+  const usuariosDoTrabalho = useMemo(() => users.filter(participaDoTrabalho), [users]);
 
   const projectToSprint = useMemo(() => {
     const map = new Map<string, Sprint>();
     for (const p of projects) {
-      if (isSpecialProjectName(p.nome)) continue;
+      if (p.is_system || isSpecialProjectName(p.nome)) continue;
       const s = sprints.find((sp) => String(sp.id) === String(p.sprint));
       if (s) map.set(String(p.id), s);
     }
@@ -369,59 +503,96 @@ export default function Metrics() {
   const visibleProjectIds = useMemo(() => {
     return new Set(
       projects
-        .filter((p) => !isSpecialProjectName(p.nome))
+        .filter((p) => !(p.is_system || isSpecialProjectName(p.nome)))
         .map((p) => String(p.id)),
     );
   }, [projects]);
 
   const getSprintForCard = (card: CardType): Sprint | null => {
-    const nested = card.projeto_detail?.sprint_detail;
-    if (nested?.id != null && String(nested.id).trim() !== '') {
-      const match = sprints.find((s) => String(s.id) === String(nested.id));
-      if (match) return match;
-      return {
-        id: String(nested.id),
-        nome: nested.nome ?? '',
-        data_inicio: nested.data_inicio,
-        fechamento_em: nested.fechamento_em,
-        duracao_dias: nested.duracao_dias ?? 0,
-        supervisor: nested.supervisor ?? '',
-        finalizada: nested.finalizada,
-        data_fim: nested.data_fim,
-        supervisor_name: nested.supervisor_name,
-      };
-    }
-    const sprintFk = card.projeto_detail?.sprint;
-    if (sprintFk != null && String(sprintFk).trim() !== '') {
-      const match = sprints.find((s) => String(s.id) === String(sprintFk));
+    // CardForMetrics traz a sprint denormalizada via select_related.
+    if (card.sprint != null && String(card.sprint).trim() !== '') {
+      const match = sprints.find((s) => String(s.id) === String(card.sprint));
       if (match) return match;
     }
     return projectToSprint.get(String(card.projeto)) ?? null;
   };
 
+  /** Cards que contam como "entregues" nas métricas:
+   * - status='finalizado' (inviabilizado NUNCA conta)
+   * - finalizado_em preenchido (data/hora real da entrega)
+   * - data_fim preenchida (deadline necessária pra calcular atraso)
+   * - projeto não-sistêmico (Suporte/Sugestões/Descartados)
+   * - projeto não-arquivado (controlado via visibleProjectIds)
+   */
   const closedCards = useMemo(() => {
     return cards.filter((c) => {
-      if (c.status !== CLOSED_STATUS || !c.data_fim) return false;
-
-      const nameFromDetail = c.projeto_detail?.nome;
-      if (nameFromDetail && isSpecialProjectName(nameFromDetail)) return false;
-
+      if (c.status !== CLOSED_STATUS) return false;
+      if (!c.finalizado_em) return false;
+      if (!c.data_fim) return false;
+      if (isSystemProject(c) || c.projeto_arquivado) return false;
       return visibleProjectIds.has(String(c.projeto));
     });
   }, [cards, visibleProjectIds]);
 
+  /** % de cards entregues no prazo, por sprint ou por mês de entrega.
+   *
+   * PARTE DOS FINALIZADOS, E NÃO DE `closedCards`. Aquela lista já exige
+   * `data_fim` e `finalizado_em`, então um card sem prazo definido sumiria
+   * ANTES de ser contado — e o aviso de excluídos mostraria zero justamente
+   * quando há mais o que avisar. Aqui a exclusão acontece dentro de
+   * `resumirPontualidade`, que a devolve somada.
+   *
+   * POR MÊS É O DA ENTREGA, não o da criação. Mesma regra que as métricas de
+   * suporte passaram a usar: um card criado em setembro e entregue em outubro
+   * conta em outubro, porque a pergunta é sobre a entrega. */
+  const pontualidadeDosCards = useMemo(() => {
+    const finalizados = cards.filter(
+      (c) =>
+        c.status === CLOSED_STATUS &&
+        !isSystemProject(c) &&
+        !c.projeto_arquivado &&
+        visibleProjectIds.has(String(c.projeto)),
+    );
+
+    const itens: ItemPontualidade[] = finalizados.map((card) => {
+      const noPrazo = entregueNoPrazo(card);
+
+      if (pontualidadePor === 'mes') {
+        const chave = card.finalizado_em ? chaveDoMes(card.finalizado_em) : null;
+        return { chave, rotulo: chave ? rotuloDoMes(chave) : '—', noPrazo };
+      }
+
+      const sprint = getSprintForCard(card);
+      return {
+        chave: sprint ? String(sprint.id) : null,
+        rotulo: sprint?.nome ?? '—',
+        // Sprint não ordena por nome ("Sprint 10" antes de "Sprint 2"), nem por
+        // id. A data de início é a única ordem que a pessoa reconhece.
+        ordem: sprint ? new Date(sprint.data_inicio).getTime() : undefined,
+        noPrazo,
+      };
+    });
+
+    return resumirPontualidade(itens);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cards, visibleProjectIds, pontualidadePor, sprints, projectToSprint]);
+
+  /** Em qual dia da sprint o card foi entregue de fato (usa finalizado_em). */
   const getDayOfSprint = (card: CardType): { sprint: Sprint; day: number } | null => {
     const sprint = getSprintForCard(card);
-    if (!sprint || !card.data_fim) return null;
+    const delivery = getCardDeliveryDate(card);
+    if (!sprint || !delivery) return null;
     const start = new Date(sprint.data_inicio).setHours(0, 0, 0, 0);
-    const end = new Date(card.data_fim).setHours(0, 0, 0, 0);
+    const end = new Date(delivery).setHours(0, 0, 0, 0);
     const day = Math.floor((end - start) / (24 * 60 * 60 * 1000)) + 1;
     if (day < 1 || day > sprint.duracao_dias) return null;
     return { sprint, day };
   };
 
   const cardsPerUserData = useMemo(() => {
-    let list = closedCards;
+    // Cards sem responsável NÃO entram nas métricas por pessoa (regra de
+    // negócio definida com o usuário). Aparecem apenas em contadores totais.
+    let list = closedCards.filter((c) => c.responsavel != null && String(c.responsavel) !== '');
     if (cardsSprintFilter) {
       const want = String(cardsSprintFilter);
       list = list.filter((c) => resolveCardSprintId(c, projects) === want);
@@ -429,37 +600,38 @@ export default function Metrics() {
     if (cardsTypeFilter) {
       list = list.filter((c) => c.tipo === cardsTypeFilter);
     }
+    // Normalizar chaves para String() — User.id vem como bigint do backend.
     const byUser = new Map<string, number>();
     for (const c of list) {
-      const uid = c.responsavel ?? 'sem_responsavel';
+      const uid = String(c.responsavel!);
       byUser.set(uid, (byUser.get(uid) ?? 0) + 1);
     }
     const entriesFromCards = Array.from(byUser.entries()).map(([userId, count]) => {
-      const user = users.find((u) => u.id === userId) ?? { id: userId, username: userId, email: '', first_name: '', last_name: '', role: '', role_display: '', profile_picture_url: null as string | null };
+      const user = users.find((u) => String(u.id) === userId) ?? { id: userId, username: userId, email: '', first_name: '', last_name: '', role: '', role_display: '', profile_picture_url: null as string | null };
       return {
         userId,
-        name: userId === 'sem_responsavel' ? 'Sem responsável' : getShortDisplayName(user),
+        name: getShortDisplayName(user as User),
         role: user.role ?? '',
         profile_picture_url: user.profile_picture_url ?? null,
         count,
       };
     });
     const userIdsFromCards = new Set(entriesFromCards.map((e) => e.userId));
-    const allUsersWithZero = users
-      .filter((u) => !userIdsFromCards.has(u.id))
+    // As entradas ZERADAS (pessoas que não aparecem em card nenhum) saem da
+    // lista de quem participa do trabalho. `entriesFromCards` acima continua
+    // vindo da lista completa — quem entregou no passado permanece no gráfico
+    // com o número real, mesmo que hoje não tenha mais acesso.
+    const allUsersWithZero = usuariosDoTrabalho
+      .filter((u) => !userIdsFromCards.has(String(u.id)))
       .map((u) => ({
-        userId: u.id,
+        userId: String(u.id),
         name: getShortDisplayName(u),
         role: u.role ?? '',
         profile_picture_url: u.profile_picture_url ?? null,
         count: 0,
       }));
-    const semResponsavel = entriesFromCards.find((e) => e.userId === 'sem_responsavel');
-    const withCount = [...entriesFromCards.filter((e) => e.userId !== 'sem_responsavel'), ...allUsersWithZero];
-    const result = [...withCount.sort((a, b) => b.count - a.count)];
-    if (semResponsavel) result.push(semResponsavel);
-    return result;
-  }, [closedCards, cardsSprintFilter, cardsTypeFilter, users, projects]);
+    return [...entriesFromCards, ...allUsersWithZero].sort((a, b) => b.count - a.count);
+  }, [closedCards, cardsSprintFilter, cardsTypeFilter, users, usuariosDoTrabalho, projects]);
 
   const heatmapData = useMemo(() => {
     const bySprintDay = new Map<string, Map<number, CardType[]>>();
@@ -528,16 +700,20 @@ export default function Metrics() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [onTimeScopeUsersDropdownOpen]);
 
+  // Seletor "Por usuários" do painel de entrega no prazo: é escolha de PESSOA
+  // para medir pontualidade, então só quem participa do trabalho entra. Um
+  // não participante selecionado geraria uma linha 0/0, com percentual sem
+  // significado.
   const filteredOnTimeScopeUsers = useMemo(() => {
     const query = onTimeScopeUsersSearchQuery.trim().toLowerCase();
-    if (!query) return users;
-    return users.filter((u) => {
+    if (!query) return usuariosDoTrabalho;
+    return usuariosDoTrabalho.filter((u) => {
       const fullName = `${u.first_name ?? ''} ${u.last_name ?? ''}`.toLowerCase();
       const username = u.username.toLowerCase();
       const role = (u.role_display || u.role || '').toLowerCase();
       return fullName.includes(query) || username.includes(query) || role.includes(query);
     });
-  }, [users, onTimeScopeUsersSearchQuery]);
+  }, [usuariosDoTrabalho, onTimeScopeUsersSearchQuery]);
 
   const handleToggleOnTimeScopeUser = (userId: string, checked: boolean) => {
     setOnTimeScopeUserIds((prev) => {
@@ -550,18 +726,22 @@ export default function Metrics() {
   };
 
   const handleOnTimeScopeSelectAll = () => {
-    setOnTimeScopeUserIds(users.map((u) => String(u.id)));
+    // "Todos" = todos os que trabalham. Marcar em bloco a lista completa
+    // injetaria linhas zeradas de quem nem enxerga card.
+    setOnTimeScopeUserIds(usuariosDoTrabalho.map((u) => String(u.id)));
   };
 
   const handleOnTimeScopeClear = () => {
     setOnTimeScopeUserIds([]);
   };
 
+  // Seletor "Por usuários" do leaderboard: mesma regra do escopo de prazo —
+  // é ranking de produtividade, não diretório.
   const filteredLeaderboardUsers = useMemo(() => {
     const query = leaderboardUsersSearchQuery.trim().toLowerCase();
-    if (!query) return users;
+    if (!query) return usuariosDoTrabalho;
 
-    return users.filter((user) => {
+    return usuariosDoTrabalho.filter((user) => {
       const fullName = `${user.first_name ?? ''} ${user.last_name ?? ''}`.toLowerCase();
       const username = user.username.toLowerCase();
       const role = (user.role_display || user.role || '').toLowerCase();
@@ -571,7 +751,7 @@ export default function Metrics() {
         role.includes(query)
       );
     });
-  }, [users, leaderboardUsersSearchQuery]);
+  }, [usuariosDoTrabalho, leaderboardUsersSearchQuery]);
 
   const handleToggleLeaderboardUser = (userId: string, checked: boolean) => {
     setLeaderboardSelectedUserIds((prev) => {
@@ -584,7 +764,8 @@ export default function Metrics() {
   };
 
   const handleSelectAllLeaderboardUsers = () => {
-    setLeaderboardSelectedUserIds(users.map((u) => u.id));
+    // Mesmo motivo do "selecionar todos" do escopo de prazo.
+    setLeaderboardSelectedUserIds(usuariosDoTrabalho.map((u) => String(u.id)));
   };
 
   const handleClearLeaderboardUsers = () => {
@@ -615,31 +796,44 @@ export default function Metrics() {
   };
 
   const leaderboardData = useMemo(() => {
-    let list = closedCards.filter((c) => c.responsavel != null && c.responsavel !== '');
+    // Cards sem responsável são ignorados no leaderboard.
+    let list = closedCards.filter((c) => c.responsavel != null && String(c.responsavel) !== '');
+    // Filtros temporais usam SEMPRE a data real de entrega (finalizado_em),
+    // não a data agendada (data_fim). Um card entregue em janeiro com prazo
+    // dezembro precisa aparecer em janeiro.
     if (leaderboardScope === 'sprint' && leaderboardSprint) {
       const want = String(leaderboardSprint);
       list = list.filter((c) => resolveCardSprintId(c, projects) === want);
     } else if (leaderboardScope === 'year') {
-      list = list.filter((c) => c.data_fim && new Date(c.data_fim).getFullYear() === leaderboardYear);
+      list = list.filter((c) => {
+        const d = getCardDeliveryDate(c);
+        return d != null && d.getFullYear() === leaderboardYear;
+      });
     } else if (leaderboardScope === 'month') {
-      list = list.filter(
-        (c) =>
-          c.data_fim &&
-          new Date(c.data_fim).getFullYear() === leaderboardMonthYear &&
-          new Date(c.data_fim).getMonth() + 1 === leaderboardMonth
-      );
+      list = list.filter((c) => {
+        const d = getCardDeliveryDate(c);
+        return (
+          d != null &&
+          d.getFullYear() === leaderboardMonthYear &&
+          d.getMonth() + 1 === leaderboardMonth
+        );
+      });
     } else if (leaderboardScope === 'interval' && leaderboardStartDate && leaderboardEndDate) {
       const start = new Date(leaderboardStartDate).setHours(0, 0, 0, 0);
       const end = new Date(leaderboardEndDate).setHours(23, 59, 59, 999);
       list = list.filter((c) => {
-        if (!c.data_fim) return false;
-        const t = new Date(c.data_fim).getTime();
+        const d = getCardDeliveryDate(c);
+        if (!d) return false;
+        const t = d.getTime();
         return t >= start && t <= end;
       });
     }
+    // IMPORTANTE: o backend devolve User.id como bigint (number), mas o type
+    // TS declara string. Para evitar mismatches em `find`/`get`, normalizamos
+    // tudo para String() nas chaves e comparações.
     const byUser = new Map<string, number>();
     for (const c of list) {
-      const uid = c.responsavel!;
+      const uid = String(c.responsavel!);
       byUser.set(uid, (byUser.get(uid) ?? 0) + 1);
     }
     const isUsersScope = leaderboardScope === 'users';
@@ -661,26 +855,22 @@ export default function Metrics() {
     let result: { userId: string; name: string; count: number; role: string; profile_picture_url: string | null }[];
     if (scopeUsers) {
       result = scopeUsers.map((userId) => {
-        const user = users.find((u) => u.id === userId);
+        const uid = String(userId);
+        const user = users.find((u) => String(u.id) === uid);
         return {
-          userId,
-          name: user ? getShortDisplayName(user) : userId,
-          count: byUser.get(userId) ?? 0,
+          userId: uid,
+          name: user ? getShortDisplayName(user) : uid,
+          count: byUser.get(uid) ?? 0,
           role: user?.role ?? '',
           profile_picture_url: user?.profile_picture_url ?? null,
         };
       });
-    } else if (isAll) {
-      result = users.map((user) => ({
-        userId: user.id,
-        name: getShortDisplayName(user),
-        count: byUser.get(user.id) ?? 0,
-        role: user.role ?? '',
-        profile_picture_url: user.profile_picture_url ?? null,
-      }));
     } else {
-      result = Array.from(byUser.entries()).map(([userId, count]) => {
-        const user = users.find((u) => u.id === userId);
+      // Quem ENTREGOU no período — nasce dos cards, então entra sempre, mesmo
+      // que a pessoa não participe mais do trabalho hoje. Esconder entrega já
+      // realizada falsearia a métrica daquele período.
+      const entradasDosCards = Array.from(byUser.entries()).map(([userId, count]) => {
+        const user = users.find((u) => String(u.id) === userId);
         return {
           userId,
           name: user ? getShortDisplayName(user) : userId,
@@ -689,6 +879,24 @@ export default function Metrics() {
           profile_picture_url: user?.profile_picture_url ?? null,
         };
       });
+      if (isAll) {
+        // "Exibir: todos os usuários" completa o ranking com quem ficou em
+        // zero no período. ESSE preenchimento sai de quem participa do
+        // trabalho: quem não participa nunca terá card e só engrossaria a
+        // cauda de zeros do gráfico.
+        const zerados = usuariosDoTrabalho
+          .filter((u) => !byUser.has(String(u.id)))
+          .map((user) => ({
+            userId: String(user.id),
+            name: getShortDisplayName(user),
+            count: 0,
+            role: user.role ?? '',
+            profile_picture_url: user.profile_picture_url ?? null,
+          }));
+        result = [...entradasDosCards, ...zerados];
+      } else {
+        result = entradasDosCards;
+      }
     }
     result.sort((a, b) => b.count - a.count);
     return limit != null ? result.slice(0, limit) : result;
@@ -704,11 +912,12 @@ export default function Metrics() {
     leaderboardSelectedUserIds,
     leaderboardLimit,
     users,
+    usuariosDoTrabalho,
     projects,
   ]);
 
   const closedCardsForOnTime = useMemo(() => {
-    let list = closedCards.filter((c) => c.responsavel != null && c.responsavel !== '');
+    let list = closedCards.filter((c) => c.responsavel != null && String(c.responsavel) !== '');
     if (onTimeScope === 'sprint' && onTimeSprint) {
       const sprintId = String(onTimeSprint);
       list = list.filter((c) => resolveCardSprintId(c, projects) === sprintId);
@@ -761,15 +970,16 @@ export default function Metrics() {
       { total: number; onTime: number; onTimeCards: CardType[]; lateCards: CardType[] }
     >();
     for (const card of closedCardsForOnTime) {
-      if (!getSprintForCard(card) || !card.data_fim || !card.responsavel) continue;
+      // Precisa de sprint (escopo), data_fim (deadline), responsavel e
+      // finalizado_em (data real de entrega). closedCards já filtra os
+      // três últimos — esta checagem é defesa adicional.
+      if (!getSprintForCard(card) || !card.data_fim || !card.responsavel || !card.finalizado_em) continue;
       const uid = String(card.responsavel);
-      const scheduledEnd = new Date(card.data_fim).getTime();
-      const completedAt = card.finalizado_em
-        ? new Date(card.finalizado_em).getTime()
-        : card.updated_at
-          ? new Date(card.updated_at).getTime()
-          : scheduledEnd;
-      const isOnTime = completedAt <= scheduledEnd;
+      // A REGRA VEM DE `lib/prazoDoCard`, espelho de `apps/projects/prazo.py`.
+      // O prazo é escolhido em minutos e a conclusão gravada em segundos, então
+      // comparar cru marcava como atrasado quem entregou dentro do minuto.
+      // Aqui os dois campos já foram checados acima, então nunca é `null`.
+      const isOnTime = entregueNoPrazo(card) === true;
       const cur = byUser.get(uid) ?? { total: 0, onTime: 0, onTimeCards: [], lateCards: [] };
       cur.total += 1;
       if (isOnTime) {
@@ -794,7 +1004,7 @@ export default function Metrics() {
       };
       const { total, onTime, onTimeCards, lateCards } = stats;
       const late = total - onTime;
-      const user = users.find((u) => String(u.id) === uid) ?? users.find((u) => u.id === userId) ?? { id: userId, username: String(userId), email: '', first_name: '', last_name: '', role: '', role_display: '', profile_picture_url: null };
+      const user = users.find((u) => String(u.id) === uid) ?? { id: uid, username: uid, email: '', first_name: '', last_name: '', role: '', role_display: '', profile_picture_url: null };
       return {
         userId,
         name: getShortDisplayName(user),
@@ -894,6 +1104,128 @@ export default function Metrics() {
     setOnTimeListTab(onTimeListModalRow.onTimeCards.length > 0 ? 'onTime' : 'late');
   }, [onTimeListModalUserId, onTimeListModalRow]);
 
+  /** Abre o modal compartilhado dos gráficos com a lista de cards do usuário.
+   * Separa em onTimeCards/lateCards com `entregueNoPrazo`. */
+  const openChartCardsModal = useCallback(
+    (title: string, description: string, cards: CardType[]) => {
+      const onTimeCards: CardType[] = [];
+      const lateCards: CardType[] = [];
+      for (const card of cards) {
+        const noPrazo = entregueNoPrazo(card);
+        // `null` = sem prazo ou sem conclusão. Continua caindo em "no prazo"
+        // por convenção, como antes: não há dado para dizer o contrário, e
+        // marcar de vermelho quem nunca teve prazo seria pior.
+        if (noPrazo === false) lateCards.push(card);
+        else onTimeCards.push(card);
+      }
+      setChartCardsModal({ title, description, onTimeCards, lateCards });
+      // Aba inicial: prefere "No prazo" se houver, senão cai pra "Fora do prazo".
+      setChartCardsTab(onTimeCards.length > 0 ? 'onTime' : 'late');
+    },
+    [],
+  );
+
+  /** Click numa barra do "Cards por Usuário" → mostra cards desse usuário
+   * já filtrados por sprint/tipo (filtros do próprio gráfico). */
+  const handleCardsPerUserBarClick = useCallback(
+    (entry: { userId: string; name: string }) => {
+      if (!entry?.userId) return;
+      const uid = String(entry.userId);
+      let list = closedCards.filter((c) => String(c.responsavel ?? '') === uid);
+      const descParts: string[] = [];
+      if (cardsSprintFilter) {
+        const want = String(cardsSprintFilter);
+        list = list.filter((c) => resolveCardSprintId(c, projects) === want);
+        const sp = sprints.find((s) => String(s.id) === want);
+        if (sp) descParts.push(`Sprint: ${sp.nome}`);
+      }
+      if (cardsTypeFilter) {
+        list = list.filter((c) => c.tipo === cardsTypeFilter);
+        const meta = CARD_TYPES.find((t) => t.value === cardsTypeFilter);
+        descParts.push(`Tipo: ${meta?.label ?? cardsTypeFilter}`);
+      }
+      const description = `${entry.name}${descParts.length ? ' · ' + descParts.join(' · ') : ''}`;
+      openChartCardsModal('Cards entregues', description, list);
+    },
+    [closedCards, cardsSprintFilter, cardsTypeFilter, projects, sprints, openChartCardsModal],
+  );
+
+  /** Click numa barra do Leaderboard → cards do usuário no escopo atual
+   * (sprint/year/month/interval/users). */
+  const handleLeaderboardBarClick = useCallback(
+    (entry: { userId: string; name: string }) => {
+      if (!entry?.userId) return;
+      const uid = String(entry.userId);
+      let list = closedCards.filter((c) => String(c.responsavel ?? '') === uid);
+      let scopeLabel = '';
+      if (leaderboardScope === 'sprint' && leaderboardSprint) {
+        const want = String(leaderboardSprint);
+        list = list.filter((c) => resolveCardSprintId(c, projects) === want);
+        const sp = sprints.find((s) => String(s.id) === want);
+        scopeLabel = `Sprint: ${sp?.nome ?? want}`;
+      } else if (leaderboardScope === 'year') {
+        list = list.filter((c) => {
+          const d = getCardDeliveryDate(c);
+          return d != null && d.getFullYear() === leaderboardYear;
+        });
+        scopeLabel = `Ano: ${leaderboardYear}`;
+      } else if (leaderboardScope === 'month') {
+        list = list.filter((c) => {
+          const d = getCardDeliveryDate(c);
+          return (
+            d != null &&
+            d.getFullYear() === leaderboardMonthYear &&
+            d.getMonth() + 1 === leaderboardMonth
+          );
+        });
+        scopeLabel = `${MONTH_NAMES[leaderboardMonth - 1]}/${leaderboardMonthYear}`;
+      } else if (leaderboardScope === 'interval' && leaderboardStartDate && leaderboardEndDate) {
+        const start = new Date(leaderboardStartDate).setHours(0, 0, 0, 0);
+        const end = new Date(leaderboardEndDate).setHours(23, 59, 59, 999);
+        list = list.filter((c) => {
+          const d = getCardDeliveryDate(c);
+          if (!d) return false;
+          const t = d.getTime();
+          return t >= start && t <= end;
+        });
+        scopeLabel = `${leaderboardStartDate} → ${leaderboardEndDate}`;
+      } else if (leaderboardScope === 'users') {
+        scopeLabel = 'Todo o histórico';
+      }
+      const description = `${entry.name}${scopeLabel ? ' · ' + scopeLabel : ''}`;
+      openChartCardsModal('Cards entregues', description, list);
+    },
+    [
+      closedCards,
+      leaderboardScope,
+      leaderboardSprint,
+      leaderboardYear,
+      leaderboardMonth,
+      leaderboardMonthYear,
+      leaderboardStartDate,
+      leaderboardEndDate,
+      projects,
+      sprints,
+      openChartCardsModal,
+    ],
+  );
+
+  /** Click numa linha da tabela de Cycle Time → cards considerados no cálculo
+   * (têm data_inicio E finalizado_em). */
+  const handleCycleTimeRowClick = useCallback(
+    (userId: string, userName: string) => {
+      const uid = String(userId);
+      const list = closedCards.filter(
+        (c) =>
+          String(c.responsavel ?? '') === uid &&
+          c.data_inicio != null &&
+          c.finalizado_em != null,
+      );
+      openChartCardsModal('Cards considerados no Cycle Time', userName, list);
+    },
+    [closedCards, openChartCardsModal],
+  );
+
   const onTimeTableUserList = useMemo(() => {
     const seen = new Set<string>();
     return onTimeTable.filter((r) => {
@@ -926,7 +1258,11 @@ export default function Metrics() {
         : new Date(projectMetricsEndDate).setHours(23, 59, 59, 999);
 
     const cardInPeriod = (card: CardType): boolean => {
+      // Para cards finalizados, comparamos com a data real de entrega
+      // (finalizado_em). Para cards em andamento, usamos data_fim ou
+      // data_inicio para verificar se o card "existe" no período.
       const t =
+        toTime(card.finalizado_em) ??
         toTime(card.data_fim) ??
         toTime(card.data_inicio) ??
         toTime((card as CardType & { created_at?: string }).created_at);
@@ -947,14 +1283,94 @@ export default function Metrics() {
       return endTime >= periodStart && startTime <= periodEnd;
     };
 
+    /**
+     * "Projeto mais longo" = projeto identificado pelo NOME normalizado.
+     * Projetos são replicados entre sprints (finalizar_sprint_replicacao),
+     * então um mesmo projeto vira N rows distintos no banco. Para medir
+     * "duração de vida" temos que AGREGAR por nome.
+     *
+     * - `firstSeen` = MIN(created_at) entre todas as instâncias
+     * - `lastSeen` = MAX(updated_at) entre todas as instâncias
+     * - `isActive` = alguma instância está em sprint NÃO finalizada
+     * - duração:
+     *   - se ATIVO: hoje - firstSeen (continua rodando)
+     *   - se inativo: lastSeen - firstSeen (já encerrou)
+     *
+     * O período selecionado pelo usuário (ano/intervalo) filtra os projetos
+     * por OVERLAP: incluímos qualquer projeto cujo intervalo [firstSeen,
+     * lastSeenOrToday] cruza com o período. Assim filtros de "ano X" ainda
+     * mostram projetos que começaram antes mas ainda estão vivos no ano X.
+     */
     let longest:
       | {
-          project: Project;
+          name: string;
           durationDays: number;
           start: string;
           end: string;
+          sprintCount: number;
+          isActive: boolean;
         }
       | null = null;
+
+    const today = Date.now();
+    const finalizedSprintIds = new Set(
+      sprints.filter((s) => !!s.finalizada).map((s) => String(s.id)),
+    );
+    type ProjectGroup = {
+      name: string;
+      firstSeen: number;
+      lastSeen: number;
+      sprintIds: Set<string>;
+      isActive: boolean;
+    };
+    const projectGroups = new Map<string, ProjectGroup>();
+    for (const project of projects) {
+      if (project.is_system || isSpecialProjectName(project.nome)) continue;
+      // Sprint nos filtros do topo: só os projetos que passaram por ela.
+      if (filtrosGlobais.sprint && !sprintsDoProjeto(project).includes(filtrosGlobais.sprint)) continue;
+      const created = toTime(project.created_at);
+      const updated = toTime(project.updated_at) ?? created;
+      if (created == null) continue;
+      const key = normalizeProjectName(project.nome) || String(project.id);
+      const sprintIds = sprintsDoProjeto(project);
+      const inActiveSprint = sprintIds.some((id) => !finalizedSprintIds.has(id));
+      const cur = projectGroups.get(key);
+      if (!cur) {
+        projectGroups.set(key, {
+          name: project.nome,
+          firstSeen: created,
+          lastSeen: updated ?? created,
+          sprintIds: new Set(sprintIds),
+          isActive: inActiveSprint,
+        });
+      } else {
+        cur.firstSeen = Math.min(cur.firstSeen, created);
+        cur.lastSeen = Math.max(cur.lastSeen, updated ?? created);
+        sprintIds.forEach((id) => cur.sprintIds.add(id));
+        if (inActiveSprint) cur.isActive = true;
+      }
+    }
+
+    for (const group of projectGroups.values()) {
+      const end = group.isActive ? today : group.lastSeen;
+      // Overlap com o período filtrado: aceitamos qualquer projeto cujo
+      // intervalo de existência cruza com [periodStart, periodEnd].
+      if (end < periodStart || group.firstSeen > periodEnd) continue;
+      const durationDays = Math.max(
+        1,
+        Math.round((end - group.firstSeen) / msPerDay),
+      );
+      if (!longest || durationDays > longest.durationDays) {
+        longest = {
+          name: group.name,
+          durationDays,
+          start: new Date(group.firstSeen).toISOString().slice(0, 10),
+          end: new Date(end).toISOString().slice(0, 10),
+          sprintCount: group.sprintIds.size,
+          isActive: group.isActive,
+        };
+      }
+    }
 
     const cardCounts = new Map<
       string,
@@ -962,8 +1378,10 @@ export default function Metrics() {
     >();
 
     for (const card of cards) {
+      // Excluir cards de projetos sistêmicos das métricas de projeto.
+      if (isSystemProject(card) || card.projeto_arquivado) continue;
       if (!cardInPeriod(card)) continue;
-      const pid = card.projeto;
+      const pid = String(card.projeto);
       const stats =
         cardCounts.get(pid) ?? {
           total: 0,
@@ -971,13 +1389,15 @@ export default function Metrics() {
           inviabilizados: 0,
         };
       stats.total += 1;
-      if (card.status === CLOSED_STATUS) stats.delivered += 1;
+      // Entregue = finalizado COM finalizado_em preenchido.
+      // Inviabilizado NUNCA conta como entregue (regra de negócio).
+      if (card.status === CLOSED_STATUS && card.finalizado_em) stats.delivered += 1;
       if (card.status === 'inviabilizado') stats.inviabilizados += 1;
       cardCounts.set(pid, stats);
     }
 
     const sprintIdsInPeriod = new Set(
-      sprints.filter(sprintOverlapsPeriod).map((s) => s.id)
+      sprints.filter(sprintOverlapsPeriod).map((s) => String(s.id))
     );
 
     let mostCards:
@@ -988,34 +1408,10 @@ export default function Metrics() {
       | null = null;
 
     for (const project of projects) {
-      const startTime =
-        toTime(project.data_inicio_desenvolvimento) ??
-        toTime(project.data_criacao) ??
-        toTime(project.created_at);
-      const endTime =
-        toTime(project.data_entrega) ??
-        toTime(project.data_homologacao) ??
-        toTime(project.nova_data_prevista) ??
-        toTime(project.updated_at);
+      // Excluir projetos sistêmicos das métricas (regra de negócio).
+      if (project.is_system || isSpecialProjectName(project.nome)) continue;
 
-      if (!projectOverlapsPeriod(startTime, endTime)) continue;
-
-      if (startTime && endTime && endTime >= startTime) {
-        const durationDays = Math.max(
-          1,
-          Math.round((endTime - startTime) / msPerDay)
-        );
-        if (!longest || durationDays > longest.durationDays) {
-          longest = {
-            project,
-            durationDays,
-            start: new Date(startTime).toISOString().slice(0, 10),
-            end: new Date(endTime).toISOString().slice(0, 10),
-          };
-        }
-      }
-
-      const stats = cardCounts.get(project.id);
+      const stats = cardCounts.get(String(project.id));
       if (stats) {
         if (!mostCards || stats.total > mostCards.stats.total) {
           mostCards = { project, stats };
@@ -1025,11 +1421,15 @@ export default function Metrics() {
 
     const byName = new Map<string, { name: string; sprintIds: Set<string> }>();
     for (const project of projects) {
-      if (!project.sprint || !sprintIdsInPeriod.has(project.sprint)) continue;
+      // Excluir sistêmicos do cálculo de recorrência.
+      if (project.is_system || isSpecialProjectName(project.nome)) continue;
+      if (filtrosGlobais.sprint && !sprintsDoProjeto(project).includes(filtrosGlobais.sprint)) continue;
+      const noPeriodo = sprintsDoProjeto(project).filter((id) => sprintIdsInPeriod.has(id));
+      if (noPeriodo.length === 0) continue;
       const key = (project.nome || '').trim().toLowerCase() || project.id;
       const entry =
         byName.get(key) ?? { name: project.nome, sprintIds: new Set<string>() };
-      entry.sprintIds.add(project.sprint);
+      noPeriodo.forEach((id) => entry.sprintIds.add(id));
       byName.set(key, entry);
     }
 
@@ -1065,7 +1465,128 @@ export default function Metrics() {
     projectMetricsYear,
     projectMetricsStartDate,
     projectMetricsEndDate,
+    filtrosGlobais.sprint,
   ]);
+
+  /** Cycle time médio = média de (finalizado_em - data_inicio) em dias.
+   * Geral, por usuário e por área. Considera apenas cards com ambas datas. */
+  const cycleTimeData = useMemo(() => {
+    const msPerDay = 24 * 60 * 60 * 1000;
+    type Bucket = { sumDays: number; count: number };
+    const overall: Bucket = { sumDays: 0, count: 0 };
+    const byUser = new Map<string, Bucket>();
+    const byArea = new Map<string, Bucket>();
+
+    for (const card of closedCards) {
+      if (!card.data_inicio || !card.finalizado_em) continue;
+      const start = new Date(card.data_inicio).getTime();
+      const end = new Date(card.finalizado_em).getTime();
+      if (Number.isNaN(start) || Number.isNaN(end) || end < start) continue;
+      const days = (end - start) / msPerDay;
+      overall.sumDays += days;
+      overall.count += 1;
+      if (card.responsavel) {
+        const uid = String(card.responsavel);
+        const cur = byUser.get(uid) ?? { sumDays: 0, count: 0 };
+        cur.sumDays += days;
+        cur.count += 1;
+        byUser.set(uid, cur);
+      }
+      const area = card.area || 'desconhecida';
+      const curA = byArea.get(area) ?? { sumDays: 0, count: 0 };
+      curA.sumDays += days;
+      curA.count += 1;
+      byArea.set(area, curA);
+    }
+
+    const fmt = (b: Bucket): number =>
+      b.count > 0 ? Math.round((b.sumDays / b.count) * 10) / 10 : 0;
+
+    const perUser = Array.from(byUser.entries())
+      .map(([userId, b]) => {
+        const user = users.find((u) => String(u.id) === userId);
+        return {
+          userId,
+          name: user ? getShortDisplayName(user) : userId,
+          role: user?.role ?? '',
+          profile_picture_url: user?.profile_picture_url ?? null,
+          avgDays: fmt(b),
+          count: b.count,
+        };
+      })
+      .sort((a, b) => a.avgDays - b.avgDays); // mais rápido primeiro
+
+    const perArea = Array.from(byArea.entries())
+      .map(([area, b]) => {
+        const meta = CARD_AREAS.find((a) => a.value === area);
+        return {
+          area,
+          label: meta?.label ?? area,
+          avgDays: fmt(b),
+          count: b.count,
+        };
+      })
+      .sort((a, b) => a.avgDays - b.avgDays);
+
+    return {
+      overall: fmt(overall),
+      overallCount: overall.count,
+      perUser,
+      perArea,
+    };
+  }, [closedCards, users]);
+
+  /** Throughput = cards finalizados / duração da sprint. Por sprint, todas. */
+  const throughputData = useMemo(() => {
+    const cardsBySprint = new Map<string, number>();
+    for (const card of closedCards) {
+      const sprint = getSprintForCard(card);
+      if (!sprint) continue;
+      cardsBySprint.set(sprint.id, (cardsBySprint.get(sprint.id) ?? 0) + 1);
+    }
+    return sprints
+      .map((s) => {
+        const delivered = cardsBySprint.get(s.id) ?? 0;
+        const days = Math.max(1, s.duracao_dias || 1);
+        return {
+          sprintId: s.id,
+          name: s.nome,
+          delivered,
+          days,
+          throughput: Math.round((delivered / days) * 100) / 100,
+          finalizada: !!s.finalizada,
+        };
+      })
+      // Ordena por data de início (mais recente primeiro).
+      .sort((a, b) => {
+        const sa = sprints.find((s) => s.id === a.sprintId);
+        const sb = sprints.find((s) => s.id === b.sprintId);
+        const ta = sa ? new Date(sa.data_inicio).getTime() : 0;
+        const tb = sb ? new Date(sb.data_inicio).getTime() : 0;
+        return tb - ta;
+      });
+  }, [closedCards, sprints]);
+
+  /** Volume por área = quantidade de cards finalizados por categoria técnica. */
+  const volumeByAreaData = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const card of closedCards) {
+      const area = card.area || 'desconhecida';
+      counts.set(area, (counts.get(area) ?? 0) + 1);
+    }
+    const total = Array.from(counts.values()).reduce((a, b) => a + b, 0);
+    return Array.from(counts.entries())
+      .map(([area, count]) => {
+        const meta = CARD_AREAS.find((a) => a.value === area);
+        return {
+          area,
+          label: meta?.label ?? area,
+          count,
+          pct: total > 0 ? Math.round((count / total) * 1000) / 10 : 0,
+        };
+      })
+      .sort((a, b) => b.count - a.count);
+  }, [closedCards]);
 
   const years = useMemo(() => {
     const set = new Set<number>();
@@ -1099,26 +1620,49 @@ export default function Metrics() {
     return Array.from(set).sort((a, b) => b - a);
   }, [projects, cards]);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center min-h-[400px]">
-        <Loader2 className="h-8 w-8 animate-spin text-[var(--color-primary)]" />
-      </div>
-    );
-  }
-
   return (
-    <div className="space-y-[24px]">
+    <TelaComCarregamento carregando={loading} mensagem="Carregando métricas…" className="space-y-[24px]">
       <div>
         <h1 className="text-2xl font-semibold text-[var(--color-foreground)] flex items-center gap-2">
           <BarChart3 className="h-7 w-7" />
           Métricas
         </h1>
         <p className="text-sm text-[var(--color-muted-foreground)] mt-1">
-          Cards fechados, entrega por sprint e consistência de prazo
+          {activeMetricsTab === 'suporte'
+            ? 'Tickets de suporte: rankings e abertura por período'
+            : 'Cards fechados, entrega por sprint e consistência de prazo'}
         </p>
       </div>
 
+      {/* Tabs internas: Projetos e Cards / Suporte (mesmo visual das tabs de Suporte) */}
+      <div className="flex items-center gap-[8px] border-b border-[var(--color-border)]">
+        {([
+          { key: 'projetos_cards', label: 'Projetos e Cards' },
+          { key: 'suporte', label: 'Suporte' },
+        ] as const).map((t) => (
+          <Button
+            key={t.key}
+            variant="ghost"
+            onClick={() => setActiveMetricsTab(t.key)}
+            className={cn(
+              'rounded-none border-b-2 border-transparent px-[16px] py-[8px] h-auto',
+              activeMetricsTab === t.key
+                ? 'border-[var(--color-primary)] text-[var(--color-primary)] font-semibold'
+                : 'text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)]',
+            )}
+          >
+            {t.label}
+          </Button>
+        ))}
+      </div>
+
+      {activeMetricsTab === 'suporte' ? (
+        <MetricasSuporte />
+      ) : (
+      <>
+      <FiltrosDasMetricas filtros={filtrosGlobais} onMudar={mudarFiltro} onLimpar={() => setFiltrosGlobais({})}
+        sprints={sprints} usuarios={users} total={cards.length} />
+      <IndicadoresDoPrd filtros={filtrosGlobais} />
       {/* Cards de totais */}
       <div className="grid gap-4 md:grid-cols-3">
         <Card>
@@ -1128,7 +1672,7 @@ export default function Metrics() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-2xl font-bold">{closedCards.length}</p>
+            <p className="text-2xl font-bold"><NumeroCrescente valor={closedCards.length} /></p>
           </CardContent>
         </Card>
         <Card>
@@ -1138,7 +1682,7 @@ export default function Metrics() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-2xl font-bold">{sprints.length}</p>
+            <p className="text-2xl font-bold"><NumeroCrescente valor={sprints.length} /></p>
           </CardContent>
         </Card>
         <Card>
@@ -1149,11 +1693,45 @@ export default function Metrics() {
           </CardHeader>
           <CardContent>
             <p className="text-2xl font-bold">
-              {new Set(closedCards.map((c) => c.responsavel).filter(Boolean)).size}
+              <NumeroCrescente
+                valor={new Set(closedCards.map((c) => c.responsavel).filter(Boolean)).size}
+              />
             </p>
           </CardContent>
         </Card>
       </div>
+
+      {/* Gráfico: % entregue no prazo */}
+      <GraficoPontualidade
+        resumo={pontualidadeDosCards}
+        titulo="Cards entregues no prazo"
+        icone={<Target className="h-5 w-5" />}
+        descricao="Percentual de cards finalizados dentro do prazo combinado."
+        rotuloItem={{ singular: 'card', plural: 'cards' }}
+        textoVazio="Nenhum card finalizado com prazo e data de conclusão registrados."
+        acoes={
+          <div className="flex items-center gap-1 rounded-md border border-[var(--color-border)] p-[2px]">
+            {([
+              ['sprint', 'Por sprint'],
+              ['mes', 'Por mês'],
+            ] as const).map(([valor, rotulo]) => (
+              <Button
+                key={valor}
+                variant="ghost"
+                size="sm"
+                onClick={() => setPontualidadePor(valor)}
+                className={
+                  pontualidadePor === valor
+                    ? 'bg-[var(--color-primary)] text-[var(--color-primary-foreground)] hover:bg-[var(--color-primary)]'
+                    : 'text-[var(--color-muted-foreground)]'
+                }
+              >
+                {rotulo}
+              </Button>
+            ))}
+          </div>
+        }
+      />
 
       {/* Gráfico: Cards fechados por usuário */}
       <Card>
@@ -1163,36 +1741,8 @@ export default function Metrics() {
             Cards finalizados por usuário
           </CardTitle>
           <CardDescription>
-            Filtre por sprint e/ou tipo de card
+            Segue os filtros do topo da página (sprint, tipo e os demais)
           </CardDescription>
-          <div className="flex flex-wrap items-center gap-4 pt-2">
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-[var(--color-foreground)] shrink-0">Sprint</label>
-              <select
-                className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
-                value={cardsSprintFilter}
-                onChange={(e) => setCardsSprintFilter(e.target.value)}
-              >
-                <option value="">Todos</option>
-                {sprints.map((s) => (
-                  <option key={s.id} value={s.id}>{s.nome}</option>
-                ))}
-              </select>
-            </div>
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-[var(--color-foreground)] shrink-0">Tipo</label>
-              <select
-                className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
-                value={cardsTypeFilter}
-                onChange={(e) => setCardsTypeFilter(e.target.value)}
-              >
-                <option value="">Todos</option>
-                {CARD_TYPES.map((t) => (
-                  <option key={t.value} value={t.value}>{t.label}</option>
-                ))}
-              </select>
-            </div>
-          </div>
         </CardHeader>
         <CardContent>
           <div
@@ -1214,7 +1764,7 @@ export default function Metrics() {
                     interval={0}
                     tickLine={false}
                     axisLine={false}
-                    tick={(props: { x: number; y: number; payload?: { value?: string }; index?: number }) => {
+                    tick={((props: { x: number; y: number; payload?: { value?: string }; index?: number }) => {
                       const { x, y, payload, index } = props;
                       const i =
                         typeof index === 'number' && index >= 0
@@ -1226,7 +1776,6 @@ export default function Metrics() {
                         <g transform={`translate(${x},${y})`}>
                           <foreignObject x={-236} y={-18} width={232} height={36} style={{ overflow: 'visible' }}>
                             <div
-                              xmlns="http://www.w3.org/1999/xhtml"
                               className="flex h-9 min-h-9 items-center gap-2 pr-1"
                             >
                               <Avatar className="h-7 w-7 shrink-0 rounded-full border border-[var(--color-border)]/60">
@@ -1244,10 +1793,19 @@ export default function Metrics() {
                           </foreignObject>
                         </g>
                       );
-                    }}
+                    }) as never}
                   />
                   <ChartTooltip content={<ChartTooltipContent nameKey="name" />} />
-                  <Bar dataKey="count" fill="var(--color-count)" radius={[0, 4, 4, 0]} name="Entregas">
+                  <Bar
+                    dataKey="count"
+                    fill="var(--color-count)"
+                    radius={[0, 4, 4, 0]}
+                    name="Entregas"
+                    cursor="pointer"
+                    onClick={(data) =>
+                      handleCardsPerUserBarClick(data as unknown as { userId: string; name: string })
+                    }
+                  >
                     {cardsPerUserData.map((row) => (
                       <Cell key={row.userId} fill={getRoleBarColor(row.role)} />
                     ))}
@@ -1274,62 +1832,67 @@ export default function Metrics() {
             Por sprint, ano, mês, intervalo ou por usuários selecionados
           </CardDescription>
           <div className="flex flex-wrap gap-4 pt-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-[220px]">
               <label className="text-sm">Escopo:</label>
-              <select
-                className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
+              <FilterSelect
+                className="min-w-[160px]"
+                clearable={false}
+                placeholder="Escopo"
+                searchPlaceholder="Buscar escopo..."
+                options={[
+                  { value: 'sprint', label: 'Por sprint' },
+                  { value: 'year', label: 'Por ano' },
+                  { value: 'month', label: 'Por mês' },
+                  { value: 'interval', label: 'Por intervalo' },
+                  { value: 'users', label: 'Por usuários' },
+                ]}
                 value={leaderboardScope}
-                onChange={(e) => setLeaderboardScope(e.target.value as 'sprint' | 'year' | 'month' | 'interval' | 'users')}
-              >
-                <option value="sprint">Por sprint</option>
-                <option value="year">Por ano</option>
-                <option value="month">Por mês</option>
-                <option value="interval">Por intervalo</option>
-                <option value="users">Por usuários</option>
-              </select>
+                onChange={(v) => setLeaderboardScope(v as 'sprint' | 'year' | 'month' | 'interval' | 'users')}
+              />
             </div>
             {leaderboardScope === 'sprint' && (
-              <select
-                className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
+              <FilterSelect
+                className="min-w-[200px]"
+                clearable={false}
+                placeholder="Sprint"
+                searchPlaceholder="Buscar sprint..."
+                options={sprints.map((s) => ({ value: String(s.id), label: s.nome }))}
                 value={leaderboardSprint}
-                onChange={(e) => setLeaderboardSprint(e.target.value)}
-              >
-                {sprints.map((s) => (
-                  <option key={s.id} value={s.id}>{s.nome}</option>
-                ))}
-              </select>
+                onChange={setLeaderboardSprint}
+                disabled={!!filtrosGlobais.sprint}
+              />
             )}
             {leaderboardScope === 'year' && (
-              <select
-                className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
-                value={leaderboardYear}
-                onChange={(e) => setLeaderboardYear(Number(e.target.value))}
-              >
-                {years.map((y) => (
-                  <option key={y} value={y}>{y}</option>
-                ))}
-              </select>
+              <FilterSelect
+                className="min-w-[120px]"
+                clearable={false}
+                placeholder="Ano"
+                searchPlaceholder="Buscar ano..."
+                options={years.map((y) => ({ value: String(y), label: String(y) }))}
+                value={String(leaderboardYear)}
+                onChange={(v) => setLeaderboardYear(Number(v))}
+              />
             )}
             {leaderboardScope === 'month' && (
               <>
-                <select
-                  className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
-                  value={leaderboardMonth}
-                  onChange={(e) => setLeaderboardMonth(Number(e.target.value))}
-                >
-                  {MONTH_NAMES.map((label, i) => (
-                    <option key={i} value={i + 1}>{label}</option>
-                  ))}
-                </select>
-                <select
-                  className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
-                  value={leaderboardMonthYear}
-                  onChange={(e) => setLeaderboardMonthYear(Number(e.target.value))}
-                >
-                  {years.map((y) => (
-                    <option key={y} value={y}>{y}</option>
-                  ))}
-                </select>
+                <FilterSelect
+                  className="min-w-[160px]"
+                  clearable={false}
+                  placeholder="Mês"
+                  searchPlaceholder="Buscar mês..."
+                  options={MONTH_NAMES.map((label, i) => ({ value: String(i + 1), label }))}
+                  value={String(leaderboardMonth)}
+                  onChange={(v) => setLeaderboardMonth(Number(v))}
+                />
+                <FilterSelect
+                  className="min-w-[120px]"
+                  clearable={false}
+                  placeholder="Ano"
+                  searchPlaceholder="Buscar ano..."
+                  options={years.map((y) => ({ value: String(y), label: String(y) }))}
+                  value={String(leaderboardMonthYear)}
+                  onChange={(v) => setLeaderboardMonthYear(Number(v))}
+                />
               </>
             )}
             {leaderboardScope === 'interval' && (
@@ -1364,12 +1927,16 @@ export default function Metrics() {
                     className="flex h-9 w-full items-center justify-between rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm text-left"
                   >
                     <span className="truncate">
+                      {/* Comparação contra os que TRABALHAM: a lista do
+                          dropdown é essa, então "todos" precisa significar
+                          "todos os selecionáveis" — senão o rótulo nunca
+                          chegaria a "Todos os usuários selecionados". */}
                       {leaderboardSelectedUserIds.length === 0 && 'Selecione os usuários'}
                       {leaderboardSelectedUserIds.length > 0 &&
-                        leaderboardSelectedUserIds.length < users.length &&
+                        leaderboardSelectedUserIds.length < usuariosDoTrabalho.length &&
                         `${leaderboardSelectedUserIds.length} usuário(s) selecionado(s)`}
-                      {leaderboardSelectedUserIds.length === users.length &&
-                        users.length > 0 &&
+                      {leaderboardSelectedUserIds.length === usuariosDoTrabalho.length &&
+                        usuariosDoTrabalho.length > 0 &&
                         'Todos os usuários selecionados'}
                     </span>
                     <ChevronDown
@@ -1410,7 +1977,7 @@ export default function Metrics() {
                                   onChange={(e) => handleToggleLeaderboardUser(String(u.id), e.target.checked)}
                                   onClick={(e) => e.stopPropagation()}
                                 />
-                                <Badge className={`shrink-0 w-[64px] ${getRoleBadgeColor(u.role)} justify-center text-xs`}>
+                                <Badge className={`shrink-0 w-[64px] ${getRoleBadgeColor(u.role)} justify-center whitespace-nowrap text-xs`}>
                                   {getRoleLabel(u.role)}
                                 </Badge>
                                 <span className="truncate">{getShortDisplayName(u)}</span>
@@ -1441,17 +2008,21 @@ export default function Metrics() {
               </div>
             )}
             {leaderboardScope !== 'users' && (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 min-w-[200px]">
                 <label className="text-sm">Exibir:</label>
-                <select
-                  className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
+                <FilterSelect
+                  className="min-w-[160px]"
+                  clearable={false}
+                  placeholder="Exibir"
+                  searchPlaceholder="Buscar opção..."
+                  options={[
+                    { value: 'top5', label: 'Top 5' },
+                    { value: 'top3', label: 'Top 3' },
+                    { value: 'all', label: 'Todos os usuários' },
+                  ]}
                   value={leaderboardLimit}
-                  onChange={(e) => setLeaderboardLimit(e.target.value as 'top5' | 'top3' | 'all')}
-                >
-                  <option value="top5">Top 5</option>
-                  <option value="top3">Top 3</option>
-                  <option value="all">Todos os usuários</option>
-                </select>
+                  onChange={(v) => setLeaderboardLimit(v as 'top5' | 'top3' | 'all')}
+                />
               </div>
             )}
           </div>
@@ -1476,7 +2047,7 @@ export default function Metrics() {
                     interval={0}
                     tickLine={false}
                     axisLine={false}
-                    tick={(props: { x: number; y: number; payload?: { value?: string }; index?: number }) => {
+                    tick={((props: { x: number; y: number; payload?: { value?: string }; index?: number }) => {
                       const { x, y, payload, index } = props;
                       const i =
                         typeof index === 'number' && index >= 0
@@ -1497,7 +2068,6 @@ export default function Metrics() {
                         <g transform={`translate(${x},${y})`}>
                           <foreignObject x={-236} y={-18} width={232} height={36} style={{ overflow: 'visible' }}>
                             <div
-                              xmlns="http://www.w3.org/1999/xhtml"
                               className="flex h-9 min-h-9 items-center gap-2 pr-1"
                             >
                               <Avatar
@@ -1517,11 +2087,20 @@ export default function Metrics() {
                           </foreignObject>
                         </g>
                       );
-                    }}
+                    }) as never}
                   />
                   <ChartTooltip content={<ChartTooltipContent nameKey="name" />} />
-                  <Bar dataKey="count" fill="var(--color-count)" radius={[0, 4, 4, 0]} name="Entregas">
-                    {leaderboardData.map((row, i) => (
+                  <Bar
+                    dataKey="count"
+                    fill="var(--color-count)"
+                    radius={[0, 4, 4, 0]}
+                    name="Entregas"
+                    cursor="pointer"
+                    onClick={(data) =>
+                      handleLeaderboardBarClick(data as unknown as { userId: string; name: string })
+                    }
+                  >
+                    {leaderboardData.map((row) => (
                       <Cell key={row.userId} fill={getRoleBarColor(row.role)} />
                     ))}
                   </Bar>
@@ -1695,19 +2274,33 @@ export default function Metrics() {
           {sprints.length === 0 && (
             <p className="text-sm text-[var(--color-muted-foreground)] py-4">Nenhuma sprint com entregas</p>
           )}
-          {heatmapTooltip && (
-            <div
-              className="fixed z-50 pointer-events-none p-3 bg-[var(--color-card)] border border-[var(--color-border)] rounded-lg shadow-lg max-w-xs max-h-48 overflow-y-auto text-sm"
-              style={{ left: Math.min(heatmapTooltip.x + 12, window.innerWidth - 280), top: heatmapTooltip.y + 12 }}
-            >
-              <p className="font-medium mb-1">{heatmapTooltip.sprintName} – Dia {heatmapTooltip.day}</p>
-              <ul className="list-disc list-inside space-y-0.5">
-                {heatmapTooltip.cards.map((c) => (
-                  <li key={c.id}>{c.nome}</li>
-                ))}
-              </ul>
-            </div>
-          )}
+          {heatmapTooltip &&
+            // PORTAL PARA O `body`. As coordenadas vêm de `clientX`/`clientY`,
+            // que são do VIEWPORT — mas `fixed` só se resolve contra o viewport
+            // quando nenhum ancestral cria containing block, e a tela vive dentro
+            // de `.pagina-entra`, que anima `transform`. Sem o portal o balão
+            // nascia ~288px à direita e ~96px abaixo do quadradinho apontado, e
+            // o erro vertical INVERTIA conforme a rolagem: como o heatmap fica
+            // no meio da página, na prática o balão saía da tela e o efeito era
+            // "esse heatmap não tem tooltip".
+            //
+            // O portal também devolve sentido ao limite da direita: medido no
+            // viewport e aplicado dentro de um bloco que começava 288px adiante,
+            // ele empurrava o balão para FORA da janela em vez de segurá-lo.
+            createPortal(
+              <div
+                className="fixed z-50 pointer-events-none p-3 bg-[var(--color-card)] border border-[var(--color-border)] rounded-lg shadow-lg max-w-xs max-h-48 overflow-y-auto text-sm"
+                style={{ left: Math.min(heatmapTooltip.x + 12, window.innerWidth - 280), top: heatmapTooltip.y + 12 }}
+              >
+                <p className="font-medium mb-1">{heatmapTooltip.sprintName} – Dia {heatmapTooltip.day}</p>
+                <ul className="list-disc list-inside space-y-0.5">
+                  {heatmapTooltip.cards.map((c) => (
+                    <li key={c.id}>{c.nome}</li>
+                  ))}
+                </ul>
+              </div>,
+              document.body,
+            )}
         </CardContent>
       </Card>
 
@@ -1726,62 +2319,67 @@ export default function Metrics() {
               </CardDescription>
             </div>
             <div className="flex flex-wrap gap-4 pt-2">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 min-w-[220px]">
                 <label className="text-sm">Escopo:</label>
-                <select
-                  className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
+                <FilterSelect
+                  className="min-w-[160px]"
+                  clearable={false}
+                  placeholder="Escopo"
+                  searchPlaceholder="Buscar escopo..."
+                  options={[
+                    { value: 'sprint', label: 'Por sprint' },
+                    { value: 'year', label: 'Por ano' },
+                    { value: 'month', label: 'Por mês' },
+                    { value: 'interval', label: 'Por intervalo' },
+                    { value: 'users', label: 'Por usuários' },
+                  ]}
                   value={onTimeScope}
-                  onChange={(e) => setOnTimeScope(e.target.value as 'sprint' | 'year' | 'month' | 'interval' | 'users')}
-                >
-                  <option value="sprint">Por sprint</option>
-                  <option value="year">Por ano</option>
-                  <option value="month">Por mês</option>
-                  <option value="interval">Por intervalo</option>
-                  <option value="users">Por usuários</option>
-                </select>
+                  onChange={(v) => setOnTimeScope(v as 'sprint' | 'year' | 'month' | 'interval' | 'users')}
+                />
               </div>
               {onTimeScope === 'sprint' && (
-                <select
-                  className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
+                <FilterSelect
+                  className="min-w-[200px]"
+                  clearable={false}
+                  placeholder="Sprint"
+                  searchPlaceholder="Buscar sprint..."
+                  options={sprints.map((s) => ({ value: String(s.id), label: s.nome }))}
                   value={onTimeSprint}
-                  onChange={(e) => setOnTimeSprint(e.target.value)}
-                >
-                  {sprints.map((s) => (
-                    <option key={s.id} value={s.id}>{s.nome}</option>
-                  ))}
-                </select>
+                  onChange={setOnTimeSprint}
+                  disabled={!!filtrosGlobais.sprint}
+                />
               )}
               {onTimeScope === 'year' && (
-                <select
-                  className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
-                  value={onTimeYear}
-                  onChange={(e) => setOnTimeYear(Number(e.target.value))}
-                >
-                  {years.map((y) => (
-                    <option key={y} value={y}>{y}</option>
-                  ))}
-                </select>
+                <FilterSelect
+                  className="min-w-[120px]"
+                  clearable={false}
+                  placeholder="Ano"
+                  searchPlaceholder="Buscar ano..."
+                  options={years.map((y) => ({ value: String(y), label: String(y) }))}
+                  value={String(onTimeYear)}
+                  onChange={(v) => setOnTimeYear(Number(v))}
+                />
               )}
               {onTimeScope === 'month' && (
                 <>
-                  <select
-                    className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
-                    value={onTimeMonth}
-                    onChange={(e) => setOnTimeMonth(Number(e.target.value))}
-                  >
-                    {MONTH_NAMES.map((label, i) => (
-                      <option key={i} value={i + 1}>{label}</option>
-                    ))}
-                  </select>
-                  <select
-                    className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
-                    value={onTimeMonthYear}
-                    onChange={(e) => setOnTimeMonthYear(Number(e.target.value))}
-                  >
-                    {years.map((y) => (
-                      <option key={y} value={y}>{y}</option>
-                    ))}
-                  </select>
+                  <FilterSelect
+                    className="min-w-[160px]"
+                    clearable={false}
+                    placeholder="Mês"
+                    searchPlaceholder="Buscar mês..."
+                    options={MONTH_NAMES.map((label, i) => ({ value: String(i + 1), label }))}
+                    value={String(onTimeMonth)}
+                    onChange={(v) => setOnTimeMonth(Number(v))}
+                  />
+                  <FilterSelect
+                    className="min-w-[120px]"
+                    clearable={false}
+                    placeholder="Ano"
+                    searchPlaceholder="Buscar ano..."
+                    options={years.map((y) => ({ value: String(y), label: String(y) }))}
+                    value={String(onTimeMonthYear)}
+                    onChange={(v) => setOnTimeMonthYear(Number(v))}
+                  />
                 </>
               )}
               {onTimeScope === 'interval' && (
@@ -1816,9 +2414,11 @@ export default function Metrics() {
                       className="flex h-9 w-full items-center justify-between rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm text-left"
                     >
                       <span className="truncate">
+                        {/* Mesma comparação do leaderboard: "todos" é sobre
+                            os selecionáveis (quem participa do trabalho). */}
                         {onTimeScopeUserIds.length === 0 && 'Selecione os usuários'}
-                        {onTimeScopeUserIds.length > 0 && onTimeScopeUserIds.length < users.length && `${onTimeScopeUserIds.length} usuário(s) selecionado(s)`}
-                        {onTimeScopeUserIds.length === users.length && users.length > 0 && 'Todos os usuários selecionados'}
+                        {onTimeScopeUserIds.length > 0 && onTimeScopeUserIds.length < usuariosDoTrabalho.length && `${onTimeScopeUserIds.length} usuário(s) selecionado(s)`}
+                        {onTimeScopeUserIds.length === usuariosDoTrabalho.length && usuariosDoTrabalho.length > 0 && 'Todos os usuários selecionados'}
                       </span>
                       <ChevronDown
                         className={`ml-2 h-4 w-4 shrink-0 text-[var(--color-muted-foreground)] transition-transform ${onTimeScopeUsersDropdownOpen ? 'rotate-180' : ''}`}
@@ -1857,7 +2457,7 @@ export default function Metrics() {
                                     onChange={(e) => handleToggleOnTimeScopeUser(uid, e.target.checked)}
                                     onClick={(e) => e.stopPropagation()}
                                   />
-                                  <Badge className={`shrink-0 w-[64px] ${getRoleBadgeColor(u.role)} justify-center text-xs`}>
+                                  <Badge className={`shrink-0 w-[64px] ${getRoleBadgeColor(u.role)} justify-center whitespace-nowrap text-xs`}>
                                     {getRoleLabel(u.role)}
                                   </Badge>
                                   <span className="truncate">{getShortDisplayName(u)}</span>
@@ -1906,9 +2506,12 @@ export default function Metrics() {
               <tbody>
                 {onTimeTableFiltered.map((row, i) => {
                   const rank = i + 1;
+                  // Cor da linha reflete a meta de 80%: vermelho = abaixo da
+                  // meta, verde = na meta. Ter "alguns cards atrasados" sozinho
+                  // não puxa para vermelho — o que conta é a % total.
                   const rowBg = row.total === 0
                     ? 'bg-[var(--color-muted)]/25'
-                    : row.late > 0 ? 'bg-[#fca5a540]' : 'bg-[#86efac40]';
+                    : row.pct < 80 ? 'bg-[#fca5a540]' : 'bg-[#86efac40]';
                   const pctColor = row.total === 0
                     ? 'text-[var(--color-muted-foreground)]'
                     : row.pct >= 90 ? 'text-green-700 dark:text-green-400' : row.pct >= 80 ? 'text-yellow-600 dark:text-yellow-500' : 'text-red-700 dark:text-red-400';
@@ -1978,6 +2581,271 @@ export default function Metrics() {
         </CardContent>
       </Card>
 
+      {/* Cycle Time médio */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Timer className="h-5 w-5" />
+            Cycle Time médio
+          </CardTitle>
+          <CardDescription>
+            Tempo médio entre o início do desenvolvimento e a conclusão real do card.
+            Cards sem uma das duas datas são ignorados.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {cycleTimeData.overallCount === 0 ? (
+            <p className="text-sm text-[var(--color-muted-foreground)]">
+              Sem dados suficientes — nenhum card finalizado possui ambas data_inicio e finalizado_em.
+            </p>
+          ) : (
+            <div className="space-y-4">
+              {/* Card grande de média geral */}
+              <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-muted)]/30 p-4">
+                <p className="text-xs uppercase tracking-wide text-[var(--color-muted-foreground)]">
+                  Média geral
+                </p>
+                <p className="mt-1 text-3xl font-bold text-[var(--color-foreground)]">
+                  <NumeroCrescente valor={cycleTimeData.overall} /> <span className="text-base font-normal text-[var(--color-muted-foreground)]">{cycleTimeData.overall === 1 ? 'Dia' : 'Dias'}</span>
+                </p>
+                <p className="text-xs text-[var(--color-muted-foreground)]">
+                  {cycleTimeData.overallCount} card{cycleTimeData.overallCount === 1 ? '' : 's'} considerado{cycleTimeData.overallCount === 1 ? '' : 's'}
+                </p>
+              </div>
+
+              {/* Tabela por área */}
+              <div>
+                <h4 className="mb-2 text-sm font-semibold text-[var(--color-foreground)]">
+                  Por área —{' '}
+                  <span className="font-normal text-[var(--color-muted-foreground)]">
+                    dias por card (em média)
+                  </span>
+                </h4>
+                {cycleTimeData.perArea.length === 0 ? (
+                  <p className="text-xs text-[var(--color-muted-foreground)]">Sem dados.</p>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                    {cycleTimeData.perArea.map((a) => {
+                      // Capitaliza só a primeira letra (mantém o resto como vem).
+                      const label = a.label
+                        ? a.label.charAt(0).toUpperCase() + a.label.slice(1).toLowerCase()
+                        : a.area;
+                      const dayWord = a.avgDays === 1 ? 'Dia' : 'Dias';
+                      return (
+                        <div
+                          key={a.area}
+                          className="rounded-md border border-[var(--color-border)] p-3"
+                        >
+                          <p className="text-xs font-medium tracking-wide text-[var(--color-muted-foreground)] truncate">
+                            {label}
+                          </p>
+                          <p className="mt-1 text-lg font-bold text-[var(--color-foreground)]">
+                            {a.avgDays}{' '}
+                            <span className="text-xs font-normal text-[var(--color-muted-foreground)]">
+                              {dayWord}
+                            </span>
+                          </p>
+                          <p className="text-[10px] text-[var(--color-muted-foreground)]">
+                            {a.count} card{a.count === 1 ? '' : 's'}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Tabela por usuário */}
+              <div>
+                <h4 className="mb-2 text-sm font-semibold text-[var(--color-foreground)]">
+                  Por usuário (mais rápido → mais lento)
+                </h4>
+                {cycleTimeData.perUser.length === 0 ? (
+                  <p className="text-xs text-[var(--color-muted-foreground)]">Sem dados.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className="border-b border-[var(--color-border)] text-left text-xs uppercase tracking-wide text-[var(--color-muted-foreground)]">
+                        <tr>
+                          <th className="px-3 py-2">Usuário</th>
+                          <th className="px-3 py-2 text-right">Cards</th>
+                          <th className="px-3 py-2 text-right">Média (dias)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {cycleTimeData.perUser.map((u) => (
+                          <tr
+                            key={u.userId}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => handleCycleTimeRowClick(u.userId, u.name)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                handleCycleTimeRowClick(u.userId, u.name);
+                              }
+                            }}
+                            className="border-b border-[var(--color-border)] last:border-0 cursor-pointer hover:bg-[var(--color-accent)]"
+                          >
+                            <td className="px-3 py-2">
+                              <div className="flex items-center gap-2">
+                                <Avatar className="h-6 w-6">
+                                  {u.profile_picture_url && <AvatarImage src={u.profile_picture_url} alt="" />}
+                                  <AvatarFallback className="text-[10px]">
+                                    {u.name.slice(0, 2).toUpperCase()}
+                                  </AvatarFallback>
+                                </Avatar>
+                                {u.role ? (
+                                  <Badge className={`${getRoleColor(u.role)} w-[64px] shrink-0 justify-center whitespace-nowrap text-[10px]`}>
+                                    {getRoleLabel(u.role)}
+                                  </Badge>
+                                ) : (
+                                  <span className="w-[64px] shrink-0" aria-hidden />
+                                )}
+                                <span>{u.name}</span>
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 text-right text-[var(--color-muted-foreground)]">
+                              {u.count}
+                            </td>
+                            <td className="px-3 py-2 text-right font-bold text-[var(--color-foreground)]">
+                              {u.avgDays}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Throughput por sprint */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Gauge className="h-5 w-5" />
+            Throughput por sprint
+          </CardTitle>
+          <CardDescription>
+            Velocidade da equipe = cards finalizados ÷ duração da sprint (em dias).
+            Sprints ordenadas pela mais recente.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {throughputData.length === 0 ? (
+            <p className="text-sm text-[var(--color-muted-foreground)]">
+              Nenhuma sprint registrada.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="border-b border-[var(--color-border)] text-left text-xs uppercase tracking-wide text-[var(--color-muted-foreground)]">
+                  <tr>
+                    <th className="px-3 py-2">Sprint</th>
+                    <th className="px-3 py-2 text-right">Entregues</th>
+                    <th className="px-3 py-2 text-right">Duração</th>
+                    <th className="px-3 py-2 text-right">Cards/dia</th>
+                    <th className="px-3 py-2">Visual</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(() => {
+                    const maxThroughput = Math.max(
+                      ...throughputData.map((t) => t.throughput),
+                      0.01,
+                    );
+                    return throughputData.map((t) => {
+                      const pctWidth = Math.round((t.throughput / maxThroughput) * 100);
+                      return (
+                        <tr key={t.sprintId} className="border-b border-[var(--color-border)] last:border-0">
+                          <td className="px-3 py-2">
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-[var(--color-foreground)]">{t.name}</span>
+                              {!t.finalizada && (
+                                <Badge className="border-green-600/40 bg-green-500/15 text-green-800 dark:text-green-400 text-[10px]">
+                                  Ativa
+                                </Badge>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 text-right text-[var(--color-muted-foreground)]">
+                            {t.delivered}
+                          </td>
+                          <td className="px-3 py-2 text-right text-[var(--color-muted-foreground)]">
+                            {t.days}d
+                          </td>
+                          <td className="px-3 py-2 text-right font-bold text-[var(--color-foreground)]">
+                            {t.throughput}
+                          </td>
+                          <td className="px-3 py-2">
+                            <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--color-muted)]">
+                              <div
+                                className="h-full bg-[var(--color-primary)]"
+                                style={{ width: `${pctWidth}%` }}
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    });
+                  })()}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Volume por Área */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Layers className="h-5 w-5" />
+            Volume por área
+          </CardTitle>
+          <CardDescription>
+            Distribuição dos cards finalizados por categoria técnica (frontend, backend, RPA, etc.).
+            Útil para planejamento de equipe e foco.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {volumeByAreaData.length === 0 ? (
+            <p className="text-sm text-[var(--color-muted-foreground)]">
+              Nenhum card finalizado.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {(() => {
+                const maxCount = Math.max(...volumeByAreaData.map((a) => a.count), 1);
+                return volumeByAreaData.map((a) => {
+                  const pctWidth = Math.round((a.count / maxCount) * 100);
+                  return (
+                    <div key={a.area}>
+                      <div className="flex items-center justify-between gap-2 text-sm">
+                        <span className="font-medium text-[var(--color-foreground)]">{a.label}</span>
+                        <span className="text-xs text-[var(--color-muted-foreground)]">
+                          {a.count} card{a.count === 1 ? '' : 's'} · {a.pct}%
+                        </span>
+                      </div>
+                      <div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-[var(--color-muted)]">
+                        <div
+                          className="h-full bg-[var(--color-primary)]"
+                          style={{ width: `${pctWidth}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* Métricas de projetos */}
       <Card>
         <CardHeader>
@@ -1989,31 +2857,31 @@ export default function Metrics() {
             Duração, volume de cards e recorrência em sprints. Filtre por ano ou por período.
           </CardDescription>
           <div className="flex flex-wrap items-center gap-4 pt-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-[220px]">
               <label className="text-sm">Filtrar por:</label>
-              <select
-                className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
+              <FilterSelect
+                className="min-w-[160px]"
+                clearable={false}
+                placeholder="Filtrar por"
+                searchPlaceholder="Buscar..."
+                options={[
+                  { value: 'year', label: 'Por ano' },
+                  { value: 'interval', label: 'Por período' },
+                ]}
                 value={projectMetricsFilter}
-                onChange={(e) =>
-                  setProjectMetricsFilter(e.target.value as 'year' | 'interval')
-                }
-              >
-                <option value="year">Por ano</option>
-                <option value="interval">Por período</option>
-              </select>
+                onChange={(v) => setProjectMetricsFilter(v as 'year' | 'interval')}
+              />
             </div>
             {projectMetricsFilter === 'year' && (
-              <select
-                className="h-9 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 text-sm"
-                value={projectMetricsYear}
-                onChange={(e) => setProjectMetricsYear(Number(e.target.value))}
-              >
-                {projectYears.map((y) => (
-                  <option key={y} value={y}>
-                    {y}
-                  </option>
-                ))}
-              </select>
+              <FilterSelect
+                className="min-w-[120px]"
+                clearable={false}
+                placeholder="Ano"
+                searchPlaceholder="Buscar ano..."
+                options={projectYears.map((y) => ({ value: String(y), label: String(y) }))}
+                value={String(projectMetricsYear)}
+                onChange={(v) => setProjectMetricsYear(Number(v))}
+              />
             )}
             {projectMetricsFilter === 'interval' && (
               <>
@@ -2050,13 +2918,33 @@ export default function Metrics() {
                 </CardHeader>
                 <CardContent className="pt-0">
                   {projectStats.longest ? (
-                    <div className="text-sm space-y-0.5">
-                      <p className="font-semibold text-[var(--color-foreground)]">
-                        {projectStats.longest.project.nome}
+                    <div className="text-sm space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="font-semibold text-[var(--color-foreground)]">
+                          {projectStats.longest.name}
+                        </p>
+                        {projectStats.longest.isActive ? (
+                          <Badge className="border-green-600/40 bg-green-500/15 text-green-800 dark:text-green-400 text-[10px]">
+                            Ativo
+                          </Badge>
+                        ) : (
+                          <Badge variant="outline" className="text-[10px]">
+                            Encerrado
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-2xl font-bold text-[var(--color-foreground)] leading-none">
+                        {projectStats.longest.durationDays}
+                        <span className="text-sm font-normal text-[var(--color-muted-foreground)]">
+                          {' '}dias
+                        </span>
                       </p>
-                      <p className="text-[var(--color-muted-foreground)]">
-                        {projectStats.longest.durationDays} dias ({projectStats.longest.start} →{' '}
-                        {projectStats.longest.end})
+                      <p className="text-xs text-[var(--color-muted-foreground)]">
+                        {projectStats.longest.start} → {projectStats.longest.end}
+                      </p>
+                      <p className="text-xs text-[var(--color-muted-foreground)]">
+                        Em {projectStats.longest.sprintCount} sprint
+                        {projectStats.longest.sprintCount === 1 ? '' : 's'}
                       </p>
                     </div>
                   ) : (
@@ -2073,15 +2961,39 @@ export default function Metrics() {
                 </CardHeader>
                 <CardContent className="pt-0">
                   {projectStats.mostCards ? (
-                    <div className="text-sm space-y-0.5">
-                      <p className="font-semibold text-[var(--color-foreground)]">
+                    <div className="text-sm space-y-1">
+                      <p className="font-semibold text-[var(--color-foreground)] truncate">
                         {projectStats.mostCards.project.nome}
                       </p>
-                      <p className="text-[var(--color-muted-foreground)]">
-                        Total: {projectStats.mostCards.stats.total} • Entregues:{' '}
-                        {projectStats.mostCards.stats.delivered} • Inviabilizados:{' '}
-                        {projectStats.mostCards.stats.inviabilizados}
+                      <p className="text-2xl font-bold text-[var(--color-foreground)] leading-none">
+                        {projectStats.mostCards.stats.total}
+                        <span className="text-sm font-normal text-[var(--color-muted-foreground)]">
+                          {' '}card{projectStats.mostCards.stats.total === 1 ? '' : 's'}
+                        </span>
                       </p>
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        <Badge className="border-green-600/40 bg-green-500/15 text-green-800 dark:text-green-400 text-[10px]">
+                          {projectStats.mostCards.stats.delivered} entregue
+                          {projectStats.mostCards.stats.delivered === 1 ? '' : 's'}
+                        </Badge>
+                        {projectStats.mostCards.stats.inviabilizados > 0 && (
+                          <Badge className="border-red-600/40 bg-red-500/15 text-red-800 dark:text-red-400 text-[10px]">
+                            {projectStats.mostCards.stats.inviabilizados} inviabilizado
+                            {projectStats.mostCards.stats.inviabilizados === 1 ? '' : 's'}
+                          </Badge>
+                        )}
+                        {(() => {
+                          const aberto =
+                            projectStats.mostCards.stats.total -
+                            projectStats.mostCards.stats.delivered -
+                            projectStats.mostCards.stats.inviabilizados;
+                          return aberto > 0 ? (
+                            <Badge variant="outline" className="text-[10px]">
+                              {aberto} em aberto
+                            </Badge>
+                          ) : null;
+                        })()}
+                      </div>
                     </div>
                   ) : (
                     <p className="text-sm text-[var(--color-muted-foreground)]">Sem cards associados.</p>
@@ -2097,11 +3009,22 @@ export default function Metrics() {
                 </CardHeader>
                 <CardContent className="pt-0">
                   {projectStats.recurrent && projectStats.recurrent.sprintCount > 1 ? (
-                    <div className="text-sm space-y-0.5">
-                      <p className="font-semibold text-[var(--color-foreground)]">
-                        {projectStats.recurrent.name}
+                    <div className="text-sm space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="font-semibold text-[var(--color-foreground)] truncate">
+                          {projectStats.recurrent.name}
+                        </p>
+                        <Badge className="border-[var(--color-primary)]/40 bg-[var(--color-primary)]/15 text-[var(--color-primary)] text-[10px]">
+                          Recorrente
+                        </Badge>
+                      </div>
+                      <p className="text-2xl font-bold text-[var(--color-foreground)] leading-none">
+                        {projectStats.recurrent.sprintCount}
+                        <span className="text-sm font-normal text-[var(--color-muted-foreground)]">
+                          {' '}sprint{projectStats.recurrent.sprintCount === 1 ? '' : 's'}
+                        </span>
                       </p>
-                      <p className="text-[var(--color-muted-foreground)]">
+                      <p className="text-xs text-[var(--color-muted-foreground)]">
                         Apareceu em {projectStats.recurrent.sprintCount} sprints diferentes.
                       </p>
                     </div>
@@ -2203,6 +3126,110 @@ export default function Metrics() {
               </div>
               <DialogFooter className="mt-0 shrink-0 border-t border-[var(--color-border)] pt-4">
                 <Button type="button" variant="outline" onClick={() => setOnTimeListModalUserId(null)}>
+                  Fechar
+                </Button>
+              </DialogFooter>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal compartilhado entre os 3 gráficos de barras (clique numa barra
+          → lista de cards do usuário). Mesmas tabs do modal de Consistência. */}
+      <Dialog
+        open={chartCardsModal != null}
+        onOpenChange={(open) => {
+          if (!open) setChartCardsModal(null);
+        }}
+        containerClassName="max-w-2xl"
+      >
+        <DialogContent
+          onClose={() => setChartCardsModal(null)}
+          className="max-h-[90vh] flex flex-col overflow-hidden"
+        >
+          <DialogHeader>
+            <DialogTitle>{chartCardsModal?.title ?? 'Cards entregues'}</DialogTitle>
+            <DialogDescription>
+              {chartCardsModal
+                ? `${chartCardsModal.description} · ${chartCardsModal.onTimeCards.length + chartCardsModal.lateCards.length} card(s)`
+                : ''}
+            </DialogDescription>
+          </DialogHeader>
+          {chartCardsModal && (
+            <div className="mt-2 flex min-h-0 flex-1 flex-col gap-0">
+              <div className="flex gap-[8px] border-b border-[var(--color-border)]">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={chartCardsModal.onTimeCards.length === 0}
+                  onClick={() => setChartCardsTab('onTime')}
+                  className={cn(
+                    'rounded-none border-b-2 border-transparent px-[16px] py-[8px] h-auto',
+                    chartCardsTab === 'onTime'
+                      ? 'border-[var(--color-primary)] text-[var(--color-primary)] font-semibold'
+                      : 'text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)]',
+                  )}
+                >
+                  No prazo ({chartCardsModal.onTimeCards.length})
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={chartCardsModal.lateCards.length === 0}
+                  onClick={() => setChartCardsTab('late')}
+                  className={cn(
+                    'rounded-none border-b-2 border-transparent px-[16px] py-[8px] h-auto',
+                    chartCardsTab === 'late'
+                      ? 'border-[var(--color-primary)] text-[var(--color-primary)] font-semibold'
+                      : 'text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)]',
+                  )}
+                >
+                  Fora do prazo ({chartCardsModal.lateCards.length})
+                </Button>
+              </div>
+              <div className="min-h-0 max-h-[min(60vh,520px)] flex-1 overflow-y-auto pr-1 pt-3">
+                {chartCardsTab === 'onTime' ? (
+                  chartCardsModal.onTimeCards.length > 0 ? (
+                    <ul className="space-y-2">
+                      {[...chartCardsModal.onTimeCards].sort(sortCardsByDeliveryDesc).map((card) => (
+                        <MetricsDeliveredCardRow
+                          key={card.id}
+                          card={card}
+                          variant="onTime"
+                          onSelect={(id) => {
+                            setChartCardsModal(null);
+                            void openConsistencyCardFromMetrics(id);
+                          }}
+                        />
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-sm text-[var(--color-muted-foreground)]">
+                      Nenhum card no prazo neste filtro.
+                    </p>
+                  )
+                ) : chartCardsModal.lateCards.length > 0 ? (
+                  <ul className="space-y-2">
+                    {[...chartCardsModal.lateCards].sort(sortCardsByDeliveryDesc).map((card) => (
+                      <MetricsDeliveredCardRow
+                        key={card.id}
+                        card={card}
+                        variant="late"
+                        onSelect={(id) => {
+                          setChartCardsModal(null);
+                          void openConsistencyCardFromMetrics(id);
+                        }}
+                      />
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-sm text-[var(--color-muted-foreground)]">
+                    Nenhum card fora do prazo neste filtro.
+                  </p>
+                )}
+              </div>
+              <DialogFooter className="mt-0 shrink-0 border-t border-[var(--color-border)] pt-4">
+                <Button type="button" variant="outline" onClick={() => setChartCardsModal(null)}>
                   Fechar
                 </Button>
               </DialogFooter>
@@ -2367,7 +3394,9 @@ export default function Metrics() {
           )}
         </DialogContent>
       </Dialog>
+      </>
+      )}
 
-    </div>
+    </TelaComCarregamento>
   );
 }

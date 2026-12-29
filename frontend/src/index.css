@@ -2,14 +2,14 @@
 
 @theme {
   /* === CORES - MODO CLARO (Material 3 inspirado) === */
-  --color-background: hsl(210 40% 98%);
-  --color-foreground: hsl(222 47% 11%);
+  --color-background: hsl(280 32% 97%);
+  --color-foreground: hsl(270 28% 13%);
 
   /* Superfícies em camadas (surface-0 é o próprio background) */
   --color-surface-0: hsl(210 40% 98%);
   --color-surface-1: hsl(0 0% 100%);
-  --color-surface-2: hsl(210 40% 97%);
-  --color-surface-3: hsl(210 40% 96%);
+  --color-surface-2: hsl(285 33% 97%);
+  --color-surface-3: hsl(285 28% 95%);
 
   --color-card: var(--color-surface-1);
   --color-card-foreground: var(--color-foreground);
@@ -19,23 +19,53 @@
   --color-popover: var(--color-surface-1);
   --color-popover-foreground: var(--color-foreground);
 
-  --color-primary: hsl(222 84% 56%);
-  --color-primary-foreground: hsl(210 40% 98%);
+  --color-primary: hsl(275 33% 45%);
+  /* O sol e a lua do interruptor de tema. Cores PRÓPRIAS, e não `--color-primary`:
+     o roxo da marca não lê como sol nem como lua, e é justamente o
+     reconhecimento imediato que faz o interruptor dispensar rótulo. Os valores
+     saem do que o botão antigo já usava — `text-amber-500` e `text-indigo-300`. */
+  /* As duas pontas do filete da marca, em UM LUGAR SÓ: os dois degradês abaixo
+     saem daqui, então mudar a marca muda os dois de uma vez. */
+  --marca-roxo: #754c99;
+  --marca-ciano: #8fd0d7;
+  /* O do cabeçalho: chega inteiro até a outra ponta. */
+  --degrade-separador: linear-gradient(
+    to right, var(--marca-roxo) 0%, var(--marca-ciano) 100%
+  );
+  /* O das listas: as mesmas cores, mas SIMÉTRICO e sumindo nas duas pontas.
+     Um filete que atravessa de ponta a ponta em cada linha vira grade;
+     esvanecendo, ele separa sem picotar a lista.
 
-  --color-secondary: hsl(210 40% 96%);
-  --color-secondary-foreground: hsl(222 47% 20%);
+     ROXO NO MEIO, CIANO NAS PONTAS. O do cabeçalho tem direção — atravessa a
+     tela de uma cor à outra. Este não vai a lugar nenhum: ele marca o meio da
+     linha e se dissolve para os dois lados, então as duas metades são espelho
+     uma da outra. */
+  --degrade-separador-esvanecido: linear-gradient(
+    to right,
+    transparent 0%,
+    var(--marca-ciano) 15%,
+    var(--marca-roxo) 50%,
+    var(--marca-ciano) 85%,
+    transparent 100%
+  );
+  --color-sol: hsl(38 92% 50%);
+  --color-lua: hsl(226 100% 84%);
+  --color-primary-foreground: hsl(0 0% 100%);
 
-  --color-muted: hsl(214 32% 94%);
-  --color-muted-foreground: hsl(215 16% 47%);
+  --color-secondary: hsl(285 33% 95%);
+  --color-secondary-foreground: hsl(270 28% 18%);
 
-  --color-accent: hsl(210 40% 96%);
-  --color-accent-foreground: hsl(222 47% 20%);
+  --color-muted: hsl(282 22% 93%);
+  --color-muted-foreground: hsl(270 10% 45%);
+
+  --color-accent: hsl(285 35% 93%);
+  --color-accent-foreground: hsl(270 28% 18%);
 
   --color-destructive: hsl(0 72% 51%);
   --color-destructive-foreground: hsl(210 40% 98%);
 
-  --color-border: hsl(214 32% 91%);
-  --color-input: hsl(214 32% 91%);
+  --color-border: hsl(285 22% 89%);
+  --color-input: hsl(285 22% 89%);
   --color-ring: var(--color-primary);
 
   /* Scrollbar (modo claro) */
@@ -62,44 +92,53 @@
   /* === SIDEBAR === */
   --sidebar-width: 256px;
   --sidebar-collapsed: 64px;
+
+  /* === MARCA BWA === */
+  --bwa-purple: #754c99;
+  --bwa-cyan:   #8fd0d7;
 }
 
 /* Tema escuro: aplicado quando a classe .dark estiver na raíz (html ou body) */
 .dark {
   /* Background quase preto com leve matiz azulada (Material 3) */
-  --color-background: hsl(222 47% 5%);
+  --color-background: hsl(270 28% 7%);
   --color-foreground: hsl(210 40% 96%);
 
-  --color-surface-0: hsl(222 47% 5%);
-  --color-surface-1: hsl(222 47% 8%);
-  --color-surface-2: hsl(222 47% 12%);
-  --color-surface-3: hsl(222 47% 16%);
+  --color-surface-0: hsl(270 28% 7%);
+  --color-surface-1: hsl(270 22% 11%);
+  --color-surface-2: hsl(270 22% 15%);
+  --color-surface-3: hsl(270 22% 19%);
 
   --color-card: var(--color-surface-1);
   --color-card-foreground: var(--color-foreground);
   /* Kanban: colunas usam muted/30 (~mesma faixa do surface-1); cards um degrau mais claros */
-  --color-kanban-card: hsl(222 28% 22%);
+  --color-kanban-card: hsl(270 16% 22%);
 
   --color-popover: var(--color-surface-2);
   --color-popover-foreground: var(--color-foreground);
 
-  --color-primary: hsl(222 84% 66%);
-  --color-primary-foreground: hsl(222 47% 10%);
+  --color-primary: hsl(275 50% 65%);
+  /* No escuro o sol nunca aparece aceso (o disco já virou lua), mas os raios
+     ainda desbotam a partir dele durante a transição — deixá-lo mais claro
+     evita que o desbotamento passe por um amarelo sujo. */
+  --color-sol: hsl(38 95% 60%);
+  --color-lua: hsl(226 100% 88%);
+  --color-primary-foreground: hsl(270 28% 10%);
 
-  --color-secondary: hsl(217 33% 17%);
+  --color-secondary: hsl(270 20% 18%);
   --color-secondary-foreground: hsl(210 40% 96%);
 
-  --color-muted: hsl(215 25% 16%);
-  --color-muted-foreground: hsl(215 20% 72%);
+  --color-muted: hsl(270 15% 17%);
+  --color-muted-foreground: hsl(270 8% 72%);
 
-  --color-accent: hsl(217 33% 20%);
+  --color-accent: hsl(270 20% 22%);
   --color-accent-foreground: hsl(210 40% 96%);
 
   --color-destructive: hsl(0 72% 60%);
   --color-destructive-foreground: hsl(210 40% 98%);
 
-  --color-border: hsl(215 25% 22%);
-  --color-input: hsl(215 25% 22%);
+  --color-border: hsl(270 15% 22%);
+  --color-input: hsl(270 15% 22%);
   --color-ring: var(--color-primary);
 
   /* Scrollbar (modo escuro) */
@@ -140,4 +179,889 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background-color: var(--scrollbar-thumb-hover);
+}
+
+/* Separador do header da página — gradiente roxo → ciano */
+.border-header-gradient {
+  border-bottom: 3px solid transparent;
+  border-image: var(--degrade-separador) 1;
+}
+
+/* Sidebar com gradiente roxo→ciano (variação F4) */
+.bg-sidebar-gradient {
+  background: linear-gradient(180deg, #754c99 0%, #6a6ab0 45%, #8fd0d7 100%);
+}
+.dark .bg-sidebar-gradient {
+  background: linear-gradient(180deg, #3a2557 0%, #2f3a5e 50%, #1f4a4e 100%);
+}
+
+/* Card de PROJETO SISTÊMICO (Monitoramento de feedbacks, Sugestões, Suporte,
+   Projetos Descartados). Mesmo degradê roxo→ciano do sistema, bem apagado:
+   o card precisa ficar LEVEMENTE diferente dos projetos de trabalho, não virar
+   um banner. Em cima do gradiente vai a cor de superfície do tema, então ele
+   continua legível em claro e escuro e o texto não perde contraste. */
+.bg-projeto-sistema {
+  /* A cor de superfície do tema fica por BAIXO e o degradê translúcido por
+     cima: é o que mantém o texto legível e o card coerente em claro/escuro. */
+  background-color: var(--color-card);
+  background-image: linear-gradient(
+    135deg,
+    rgba(117, 76, 153, 0.12) 0%,
+    rgba(143, 208, 215, 0.12) 100%
+  );
+}
+.dark .bg-projeto-sistema {
+  /* No escuro o mesmo alfa desaparece contra o fundo — sobe um pouco. */
+  background-image: linear-gradient(
+    135deg,
+    rgba(117, 76, 153, 0.28) 0%,
+    rgba(143, 208, 215, 0.20) 100%
+  );
+}
+
+/* Entrada/saída dos FLUXOS AUTOMÁTICOS ao ligar/desligar a opção.
+   Anima `max-width` junto com opacidade e deslocamento: sem isso o vizinho
+   salta na hora, e a transição de opacidade sozinha pareceria um piscar.
+   `overflow: hidden` impede o conteúdo de vazar enquanto a largura encolhe. */
+@keyframes fluxo-sistema-entra {
+  from { opacity: 0; transform: translateX(-12px); max-width: 0; margin-right: 0; }
+  to   { opacity: 1; transform: none;              max-width: 320px; }
+}
+@keyframes fluxo-sistema-sai {
+  from { opacity: 1; transform: none;              max-width: 320px; }
+  to   { opacity: 0; transform: translateX(-12px); max-width: 0; margin-right: 0; }
+}
+.fluxo-sistema-entra {
+  overflow: hidden;
+  animation: fluxo-sistema-entra 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fluxo-sistema-sai {
+  overflow: hidden;
+  /* `forwards`: sem isso o elemento pisca de volta ao estado inicial no último
+     quadro, antes de o React desmontá-lo. */
+  animation: fluxo-sistema-sai 200ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  pointer-events: none;
+}
+/* Quem pediu menos movimento no sistema recebe o corte seco, sem deslizamento. */
+@media (prefers-reduced-motion: reduce) {
+  .fluxo-sistema-entra,
+  .fluxo-sistema-sai {
+    animation-duration: 1ms;
+  }
+}
+
+/* Fundo da PÁGINA PÚBLICA de feedback.
+   Mesmas cores do `bg-app-mesh`, porém bem mais presentes: aqui não há sidebar
+   com o degradê da marca, então é o fundo que carrega sozinho a identidade.
+   Três manchas em vez de duas, opacidade maior e alcance mais largo. */
+.bg-feedback-mesh {
+  background-color: var(--color-background);
+  background-image:
+    radial-gradient(circle at 12% -5%, rgba(117, 76, 153, 0.34) 0%, transparent 55%),
+    radial-gradient(circle at 92% 8%, rgba(143, 208, 215, 0.30) 0%, transparent 50%),
+    radial-gradient(circle at 50% 108%, rgba(117, 76, 153, 0.22) 0%, transparent 60%);
+  background-attachment: fixed;
+}
+.dark .bg-feedback-mesh {
+  background-color: var(--color-background);
+  background-image:
+    radial-gradient(circle at 12% -5%, rgba(117, 76, 153, 0.40) 0%, transparent 55%),
+    radial-gradient(circle at 92% 8%, rgba(143, 208, 215, 0.22) 0%, transparent 50%),
+    radial-gradient(circle at 50% 108%, rgba(117, 76, 153, 0.26) 0%, transparent 60%);
+  background-attachment: fixed;
+}
+
+/* Troca de tela do formulário público (apresentação → perguntas).
+   A saída não é animada de propósito: as duas telas ocupam o mesmo espaço no
+   cartão, então animar as duas exigiria posicionamento absoluto e um salto de
+   altura. A entrada sozinha já dá a leitura de "avançou um passo". */
+@keyframes feedback-tela-entra {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: none; }
+}
+.feedback-tela {
+  animation: feedback-tela-entra 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .feedback-tela { animation-duration: 1ms; }
+}
+
+/* Bloco de feedback do card (link / contagem de dias / tags) aparecendo.
+   Existe porque o conteúdo TROCA ao mover o card de etapa: sem transição, o
+   link some e a contagem surge no mesmo quadro, o que lê como falha de render
+   em vez de mudança de estado. */
+@keyframes feedback-bloco-entra {
+  from { opacity: 0; transform: translateY(-4px); }
+  to   { opacity: 1; transform: none; }
+}
+.feedback-bloco-entra {
+  animation: feedback-bloco-entra 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .feedback-bloco-entra { animation-duration: 1ms; }
+}
+
+/* Painel de vidro do formulário público.
+   `backdrop-filter` sobre um fundo semi-transparente: é o desfoque do que está
+   ATRÁS que faz o vidro — sem ele seria só um cartão claro. O `saturate` evita
+   que o desfoque lave as cores das manchas. */
+.painel-vidro {
+  background-color: color-mix(in srgb, var(--color-card) 72%, transparent);
+  backdrop-filter: blur(14px) saturate(1.3);
+  -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  border-color: color-mix(in srgb, var(--color-border) 60%, transparent);
+  box-shadow:
+    0 1px 0 0 rgba(255, 255, 255, 0.35) inset,
+    0 18px 48px -24px rgba(117, 76, 153, 0.45);
+}
+.dark .painel-vidro {
+  background-color: color-mix(in srgb, var(--color-card) 62%, transparent);
+  box-shadow:
+    0 1px 0 0 rgba(255, 255, 255, 0.06) inset,
+    0 18px 48px -24px rgba(0, 0, 0, 0.7);
+}
+/* Sem suporte a backdrop-filter (Firefox com a flag desligada, navegador
+   antigo): cai num cartão sólido em vez de um retângulo semitransparente
+   ilegível por cima das manchas. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .painel-vidro {
+    background-color: var(--color-card);
+  }
+}
+
+/* Fundo "mesh" — duas manchas radiais bem suaves */
+.bg-app-mesh {
+  background-color: var(--color-background);
+  background-image:
+    radial-gradient(circle at 15% 0%,  #ecdef5 0%, transparent 50%),
+    radial-gradient(circle at 95% 100%, #d8edf0 0%, transparent 55%);
+  background-attachment: fixed;
+}
+.dark .bg-app-mesh {
+  background-color: var(--color-background);
+  background-image:
+    radial-gradient(circle at 15% 0%,   rgba(117, 76, 153, 0.10) 0%, transparent 50%),
+    radial-gradient(circle at 95% 100%, rgba(143, 208, 215, 0.08) 0%, transparent 55%);
+  background-attachment: fixed;
+}
+
+/* Anel de campo obrigatório vazio: vermelho piscando. Anima só a OPACIDADE do
+   box-shadow (aparece/desaparece), com spread fixo de 1px — mesma grossura,
+   sem crescer. */
+@keyframes required-ring-blink {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(239, 68, 68, 1); }
+  50%      { box-shadow: 0 0 0 1px rgba(239, 68, 68, 0); }
+}
+.required-ring-blink {
+  animation: required-ring-blink 1.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .required-ring-blink {
+    animation: none;
+    box-shadow: 0 0 0 1px rgba(239, 68, 68, 1);
+  }
+}
+
+/* ── Carregamento da tela: a página já está lá, só não está pronta ────────
+   A tela NÃO é substituída por um spinner. Ela renderiza inteira — cabeçalho,
+   colunas, filtros — desfocada e vazia, e vai ficando nítida conforme os dados
+   chegam.
+
+   A diferença não é estética. Trocar a página por um spinner e depois pelo
+   conteúdo faz o layout aparecer do nada: o olho não tem para onde ir e a
+   espera parece maior do que foi. Mostrando a estrutura desde o primeiro
+   quadro, a pessoa já sabe o que vem, onde vai olhar, e só falta o conteúdo
+   resolver.
+
+   É TRANSIÇÃO, e não animação de entrada, porque o elemento é o MESMO antes e
+   depois: só a classe `.tela-carregando` sai quando os dados chegam, e o
+   navegador interpola daí. Uma `@keyframes` exigiria remontar o nó, que é
+   justamente o "piscar" que se quer evitar.
+
+   `pointer-events: none` enquanto carrega: o quadro desfocado ainda tem
+   colunas e botões reais embaixo, e clicar numa coluna que ainda não recebeu
+   os cards levaria a um estado que a pessoa não pediu. */
+.tela-conteudo {
+  transition: filter 340ms cubic-bezier(0.22, 1, 0.36, 1),
+              opacity 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tela-conteudo.tela-carregando {
+  /* Raio pequeno e opacidade alta de propósito: o objetivo é dizer "ainda não",
+     não esconder. Desfoque forte sobre um kanban inteiro custa caro para
+     compor e ainda dá a impressão de tela quebrada. */
+  filter: blur(5px);
+  opacity: 0.55;
+  pointer-events: none;
+  user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  /* Sem interpolação para quem pediu menos movimento — o conteúdo troca de
+     estado direto. O desfoque em si continua, porque ele comunica "carregando";
+     o que sai é o movimento entre os dois estados. */
+  .tela-conteudo { transition: none; }
+}
+
+/* O aviso de carregamento, centralizado sobre a área útil.
+   Substitui o spinner: "Carregando cards" diz O QUE está sendo esperado, e uma
+   bolinha girando não diz. `pointer-events: none` para o aviso não capturar o
+   clique destinado ao que está atrás dele. */
+.aviso-carregando {
+  /* HORIZONTAL no conteudo, VERTICAL em uma tela. Os dois eixos resolvidos de
+     formas diferentes, porque as perguntas sao diferentes.
+
+     Horizontal: `absolute` + `inset-inline: 0` prende ao bloco de conteudo,
+     entao a barra lateral e respeitada. Com `fixed` o aviso centralizava no
+     monitor e aparecia deslocado para a esquerda do conteudo.
+
+     Vertical: altura de EXATAMENTE uma tela. A tentativa anterior usava
+     `min(100%, calc(100vh - 128px))`, e o `100%` nao resolve contra um pai de
+     altura automatica — a altura virava a do conteudo INTEIRO e, em paginas
+     longas como Metricas, o centro caia no meio de milhares de pixels, muito
+     abaixo do que esta na tela. Uma tela fixa resolve: no momento do
+     carregamento o scroll esta no topo, entao este retangulo E a area visivel.
+
+     128px = cabecalho (64) + o respiro do <main> (64), o mesmo desconto que as
+     paginas usam em `h-[calc(100vh-64px-64px)]`. */
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: calc(100vh - 128px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 30;
+  /* MESMA transicao do conteudo, para os dois sairem JUNTOS.
+     Antes o aviso simplesmente desmontava quando os dados chegavam, enquanto o
+     desfoque ainda levava a duracao da cascata para sair — a mensagem sumia e a
+     tela continuava borrada, o que lia como travamento. Agora ele desbota no
+     mesmo tempo e com a mesma curva. */
+  transition: opacity 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* O aviso já cumpriu o papel: desbota junto com o desfoque. Fica montado
+   durante a saida (desmontar cancelaria a transicao no primeiro quadro). */
+.aviso-carregando.aviso-saindo {
+  opacity: 0;
+  /* `visibility` com atraso igual ao da transicao: some da arvore de
+     acessibilidade DEPOIS de desbotar, para o leitor de tela nao continuar
+     anunciando "carregando" numa pagina que ja carregou. */
+  visibility: hidden;
+  transition: opacity 340ms cubic-bezier(0.22, 1, 0.36, 1),
+              visibility 0s linear 340ms;
+}
+
+/* ── Entrada dos cards na coluna, de cima para baixo ─────────────────────
+   Cada card surge crescendo de 0.94 para o tamanho normal, com um atraso
+   proporcional à posição na coluna. O efeito diz "estes são os seus cards,
+   nesta ordem" — todos aparecendo no mesmo quadro é uma parede que o olho não
+   consegue percorrer.
+
+   `backwards` no fill-mode é o que faz o escalonamento existir: sem ele, o card
+   fica VISÍVEL durante o atraso e só então anima, e os quarenta piscam juntos
+   antes de começar. Com ele, o estado inicial (invisível) vale desde já.
+
+   A animação vai num INVÓLUCRO, e não no card: o nó do card carrega o
+   `transform` do dnd-kit durante o arrasto, e animação sobrepõe estilo inline
+   na cascata — o card animando enquanto é arrastado sairia do dedo.
+
+   O atraso é limitado no componente (ver `ordemEntrada`): numa coluna com
+   quarenta cards, 45 ms por posição daria quase dois segundos até o último, e
+   "suave" viraria "lento". */
+@keyframes card-entra {
+  from { opacity: 0; transform: scale(0.92); }
+  to   { opacity: 1; transform: none; }
+}
+.card-entra {
+  /* 420ms com uma curva que desacelera bem no fim (0.16, 1, 0.3, 1): o card
+     chega ao tamanho final devagar, em vez de "estalar" no lugar. A 260ms o
+     movimento existia mas terminava antes de o olho acompanhar — lia como
+     piscada, não como entrada. */
+  animation: card-entra 420ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+@media (prefers-reduced-motion: reduce) {
+  /* Nem atraso nem escala: os cards ficam lá, imediatamente. Escalonar a
+     entrada é movimento por estética, exatamente o que a preferência pede para
+     não fazer. */
+  .card-entra { animation: none; }
+}
+
+/* ── Roleta em destaque durante o sorteio ────────────────────────────────
+   Ao girar, a roleta sai do canto da tela e ocupa o centro, sobre um fundo
+   desfocado. O motivo não é enfeite: o sorteio é o momento em que todo mundo
+   está olhando para a mesma coisa ao mesmo tempo, e disputar atenção com as
+   listas ao lado é o oposto do que a cena pede.
+
+   A EXPANSÃO ACONTECE ANTES DO GIRO. Começar a girar durante o movimento
+   somaria duas animações no mesmo instante e a roleta pareceria tremer; quem
+   dispara o giro é o fim da transição (ver `onTransitionEnd` no componente),
+   não um tempo cravado — assim os dois nunca se sobrepõem, mesmo em máquina
+   lenta. */
+.roleta-destaque-fundo {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(6px);
+  animation: roleta-fundo-entra 420ms ease-out;
+}
+@keyframes roleta-fundo-entra {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+/* A roleta em si: sai do lugar dela e vai para o centro do viewport.
+   `position: fixed` com translate no centro, e a transição cuidando do resto —
+   o elemento é O MESMO, então não há troca de nó nem recarga do canvas da
+   roleta no meio do caminho. */
+.roleta-em-destaque {
+  position: fixed !important;
+  top: 50%;
+  left: 50%;
+  z-index: 61;
+  width: min(78vh, 78vw) !important;
+  height: min(78vh, 78vw) !important;
+  max-width: none !important;
+  max-height: none !important;
+  /* A ENTRADA E POR `transform`, NAO POR `width`/`height`.
+     Animar largura e altura forca o navegador a recalcular layout a cada
+     quadro, e num elemento com um canvas dentro isso sai aos solavancos - era
+     o que fazia a expansao parecer dura. `transform` e composto na GPU: o
+     tamanho final ja esta aplicado desde o primeiro quadro (entao o canvas
+     desenha nitido), e o que cresce e a escala.
+
+     620ms com uma curva que desacelera bem no fim: a roleta chega ao lugar
+     assentando, em vez de estalar. */
+  transform: translate(-50%, -50%);
+  animation: roleta-destaque-entra 620ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes roleta-destaque-entra {
+  from { transform: translate(-50%, -50%) scale(0.72); opacity: 0; }
+  60%  { opacity: 1; }
+  to   { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .roleta-destaque-fundo { animation: none; }
+  .roleta-em-destaque { animation: none; }
+}
+
+/* ── Entrada da PÁGINA ao navegar ────────────────────────────────────────
+   A estrutura da tela (cabeçalho, colunas, cartões vazios) tambem entra
+   suavemente, e não com corte seco.
+
+   POR QUE NUM ELEMENTO SEPARADO do `.tela-conteudo`: aquele carrega o estado de
+   desfoque, que anima `opacity` e `filter`. Uma animação de entrada no MESMO
+   elemento disputaria a `opacity` com a transição do desfoque — animação vence
+   transição na cascata, e o resultado seria a tela piscando de volta ao opaco
+   no meio da revelação. Aqui a entrada mora no invólucro externo, e o desfoque
+   no interno: cada um cuida de uma coisa.
+
+   Curta (240ms) e discreta de proposito: isto acontece a CADA navegação, e um
+   efeito longo transforma trocar de página numa espera. */
+@keyframes pagina-entra {
+  from { opacity: 0; transform: translateY(12px) scale(0.994); }
+  to   { opacity: 1; transform: none; }
+}
+.pagina-entra {
+  /* 420ms com uma curva de desaceleracao longa (0.16, 1, 0.3, 1): a maior parte
+     do movimento acontece no comeco e o fim e quase parado, entao a pagina
+     "assenta" em vez de chegar e travar. A 240ms o movimento existia mas
+     terminava antes de o olho acompanhar - lia como piscada, nao como
+     transicao.
+
+     A escala minima (0.994) e o que dá profundidade: um deslocamento sozinho
+     parece um empurrao lateral; com a escala, a tela parece VIR de tras, que e
+     o que se espera ao trocar de pagina. Exagerar aqui vira efeito de
+     apresentacao de slides.
+
+     `both` no fill-mode: sem ele existe um quadro em que o navegador desenha o
+     estado FINAL antes de a animacao comecar, e esse quadro pisca. */
+  animation: pagina-entra 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pagina-entra { animation: none; }
+}
+
+/* ===========================================================================
+   ARRASTAR CARDS NO KANBAN
+
+   O arrasto tinha as pecas certas — `DragOverlay` com um clone seguindo o dedo —
+   e nenhuma camada de animacao: o clone NASCIA pronto, ja girado e com sombra
+   cheia, e o card de origem simplesmente ficava invisivel. Duas consequencias
+   que so aparecem quando se usa: nao ha o instante de "peguei", e a lacuna
+   deixada para tras nao se identifica como destino, e um buraco.
+
+   ONDE CADA ANIMACAO PODE MORAR. O no que o dnd-kit posiciona recebe um
+   `transform` inline a cada quadro. Animacao CSS VENCE estilo inline na
+   cascata, entao animar `transform` naquele no faz o card escapar do dedo — o
+   projeto ja aprendeu isso na entrada em cascata dos cards, que por isso vive
+   num involucro. Aqui vale a mesma regra: a animacao de levantar fica no FILHO
+   do overlay, nunca no no posicionado.
+   =========================================================================== */
+
+@keyframes card-levanta {
+  from {
+    transform: scale(1) rotate(0deg);
+    box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  }
+  to {
+    transform: scale(1.03) rotate(2deg);
+    box-shadow: 0 25px 50px -12px rgb(0 0 0 / 0.35);
+  }
+}
+
+/* O clone que segue o dedo. A escala de 1.03 e a inclinacao de 2 graus sao
+   pequenas de proposito: o suficiente para o card descolar do plano da pagina,
+   sem virar truque. O que de fato da o peso e a sombra longa, que sugere
+   altura. */
+.card-arrastado {
+  animation: card-levanta 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  cursor: grabbing;
+}
+
+/* O LUGAR DE ONDE O CARD SAIU, mostrado como destino e nao como buraco.
+   O card de origem continua ocupando o espaco (e o que segura a lacuna aberta),
+   mas some por completo — entao a lista parecia ter um vazio inexplicavel. Com
+   o contorno tracejado, o mesmo espaco passa a dizer "e aqui que ele cai".
+   `visibility` nos filhos, e nao `display: none`: a altura tem de continuar
+   sendo a do card, senao a lacuna encolhe e a lista inteira pula. */
+@keyframes slot-entra {
+  from { opacity: 0; transform: scale(0.97); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+.card-fantasma {
+  /* O SLOT É DESENHADO NUM PSEUDOELEMENTO, e não no próprio card.
+     Duas razões, e a primeira é a que importa:
+
+     1. A ANIMAÇÃO DE ENTRADA ANIMA `transform`, e o dnd-kit escreve `transform`
+        INLINE neste mesmo nó — inclusive no card ativo, porque
+        `verticalListSortingStrategy` devolve deslocamento para ele também
+        (sortable.esm.js:221). Animação vence estilo inline na cascata: por
+        180ms o card deixaria de seguir a reorganização da lista. É a mesma
+        armadilha que fez a entrada em cascata dos cards morar num invólucro.
+     2. Sendo `absolute`, o pseudoelemento está fora do fluxo — a borda tracejada
+        não soma altura nenhuma, então a lista não pula ao começar o arrasto. */
+  position: relative;
+  background-color: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+.card-fantasma::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 8px;
+  border: 2px dashed color-mix(in oklab, var(--color-primary) 55%, transparent);
+  background: color-mix(in oklab, var(--color-primary) 5%, transparent);
+  /* 180ms: tempo de o olho registrar que o espaço ficou reservado, sem competir
+     com o card que acabou de subir. */
+  animation: slot-entra 180ms ease both;
+}
+/* `visibility` e não `display: none`: a altura tem de continuar sendo a do card,
+   senão a lacuna encolhe e a lista inteira pula. O pseudoelemento não é filho,
+   então não é atingido por esta regra. */
+.card-fantasma > * {
+  visibility: hidden;
+}
+
+/* A COLUNA QUE VAI RECEBER. O realce anterior mudava borda e fundo por
+   `transition-colors`; o anel adiciona a leitura de "alvo ativo" sem mexer no
+   tamanho da caixa — mudar largura ou padding aqui empurraria as colunas
+   vizinhas no meio do arrasto. */
+.coluna-recebendo {
+  /* O anel POR FORA (e não `inset`) é o do desenho: ele contorna a coluna como
+     um halo, o que a destaca sem parecer que a borda engrossou. */
+  border-color: var(--color-primary) !important;
+  background-color: color-mix(in oklab, var(--color-primary) 7%, transparent);
+  box-shadow: 0 0 0 5px color-mix(in oklab, var(--color-primary) 12%, transparent);
+}
+
+/* Enquanto arrasta, o cursor e o mesmo em toda a pagina.
+   Sem isto o cursor volta a ser seta assim que o ponteiro sai de cima do card —
+   e durante um arrasto ele sai o tempo todo, porque o card real fica parado e
+   quem se move e o clone. A selecao de texto tambem precisa morrer: arrastar
+   por cima de um titulo selecionava o texto no caminho. */
+body.arrastando,
+body.arrastando * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+/* A DESCIDA DESFAZ O QUE A SUBIDA FEZ.
+   `.card-arrastado` termina em `scale(1.03) rotate(2deg)` e e `forwards`, entao
+   sem isto o clone CHEGA torto e maior no destino e so entao some, dando lugar
+   ao card real, que esta reto. O pulo acontece no ultimo quadro do gesto, que e
+   justamente onde o olho esta. A duracao acompanha a de `ANIMACAO_DE_SOLTAR`
+   (260ms) para as duas coisas terminarem juntas: o clone chega reto no mesmo
+   instante em que chega no lugar. */
+@keyframes card-pousa {
+  to {
+    transform: scale(1) rotate(0deg);
+    box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  }
+}
+.card-pousando .card-arrastado {
+  animation: card-pousa 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* A PRESSÃO ANTES DO ARRASTO. O card afunda 2,5% ao ser pressionado e volta se
+   o dedo sair sem arrastar. É o retorno tátil que diz "peguei" antes de qualquer
+   movimento — sem ele, um clique e um arrasto começam idênticos.
+   `:active` e não JS: o navegador já sabe quando o botão está pressionado, e a
+   volta ao soltar sai de graça. */
+.card-arrastavel {
+  transition: transform 130ms ease-out;
+}
+.card-arrastavel:active {
+  transform: scale(0.975);
+}
+
+/* O ASSENTAMENTO, depois que o card chega ao destino. Ele passa do ponto e
+   volta — gira 6 graus, corrige para -2 e para em zero. É o que transforma
+   "o card apareceu na outra coluna" em "o card foi parar ali". */
+@keyframes card-assenta {
+  0%   { transform: perspective(900px) rotateY(6deg) scale(1.05); }
+  55%  { transform: perspective(900px) rotateY(-2deg) scale(0.99); }
+  100% { transform: perspective(900px) rotateY(0deg) scale(1); }
+}
+.card-assentando {
+  animation: card-assenta 380ms cubic-bezier(0.3, 1.2, 0.4, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card-arrastavel { transition: none; }
+  .card-arrastavel:active { transform: none; }
+  .card-assentando { animation: none; }
+  .card-fantasma { animation: none; }
+  .card-pousando .card-arrastado { animation: none; }
+  .card-arrastado {
+    animation: none;
+    transform: rotate(2deg);
+    box-shadow: 0 25px 50px -12px rgb(0 0 0 / 0.35);
+  }
+}
+
+/* A timeline recolhida entrando no canto.
+   Vem de fora pela direita e assenta: o gesto conta que ela FOI PARA ALI, em vez
+   de simplesmente aparecer noutro lugar. Curta (220ms) porque acontece toda vez
+   que alguem quer espaco na tela, e efeito repetido tem de ser breve. */
+@keyframes timeline-pastilha-entra {
+  from { opacity: 0; transform: translateX(16px) scale(0.96); }
+  to   { opacity: 1; transform: none; }
+}
+.timeline-pastilha {
+  animation: timeline-pastilha-entra 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .timeline-pastilha { animation: none; }
+}
+
+/* A TIMELINE ENTRANDO E SAINDO PELA DIREITA.
+   O painel vem de fora da tela e volta para fora — ele mora na borda direita,
+   entao e de la que faz sentido chegar. `forwards` na saida: sem ele o painel
+   voltaria ao lugar no ultimo quadro, antes de o React desmonta-lo, e o efeito
+   seria um pulo.
+
+   Sao 280ms contra os 220ms da pastilha: o painel percorre 480px e a pastilha
+   uns poucos, e velocidade constante importa mais que duracao igual. */
+@keyframes painel-timeline-entra {
+  from { transform: translateX(100%); opacity: 0.4; }
+  to   { transform: none;             opacity: 1; }
+}
+@keyframes painel-timeline-sai {
+  from { transform: none;             opacity: 1; }
+  to   { transform: translateX(100%); opacity: 0.4; }
+}
+.painel-timeline-entra {
+  animation: painel-timeline-entra 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.painel-timeline-sai {
+  animation: painel-timeline-sai 280ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+@keyframes timeline-pastilha-sai {
+  from { opacity: 1; transform: none; }
+  to   { opacity: 0; transform: translateX(16px) scale(0.96); }
+}
+.timeline-pastilha-sai {
+  animation: timeline-pastilha-sai 220ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Sem animacao NAO HA `animationend`, e a troca de vista depende dele. Por
+     isso quem pede menos movimento troca direto no clique, em JS — ver
+     `trocarVista` em CardLogsModal. Estas regras existem para o caso de a
+     animacao rodar mesmo assim. */
+  .painel-timeline-entra,
+  .painel-timeline-sai,
+  .timeline-pastilha-sai { animation: none; }
+}
+
+/* ── Daily Mode da página de Prioridades ─────────────────────────────────
+   A tela troca de PESSOA, e não de conteúdo qualquer: a reunião anda de um em
+   um, e o movimento precisa dizer para que lado andou. Por isso são duas
+   animações espelhadas em vez de um fade só — voltar com a mesma animação de
+   avançar faz a pessoa perder a conta de onde está na fila.
+
+   POR QUE NÃO REUSEI `.fluxo-sistema-entra`, que é a única do projeto que já
+   desliza na horizontal: ela anima `max-width: 320px`, um valor fixo escrito
+   para o cartão de fluxos automáticos. Aqui as colunas são de grade e têm
+   largura variável, então o `max-width` cortaria o conteúdo no meio da entrada.
+
+   As listas DENTRO das colunas não usam nada disto: continuam com `.card-entra`
+   e a cascata padrão do projeto, que é o que dá o escalonamento. */
+@keyframes daily-entra {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes daily-pessoa-avante {
+  from { opacity: 0; transform: translateX(34px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes daily-pessoa-atras {
+  from { opacity: 0; transform: translateX(-34px); }
+  to   { opacity: 1; transform: none; }
+}
+/* `both` pelo mesmo motivo de `.card-entra`: sem ele o painel fica visível no
+   estado final durante o primeiro quadro e a entrada lê como piscada. */
+.daily-entra {
+  animation: daily-entra 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+/* 520ms, e nao 320. A 320 o movimento existia mas terminava antes de o olho
+   acompanhar — lia como corte, nao como troca de pessoa. Mesmo raciocinio que
+   levou `.card-entra` de 260 para 420ms.
+
+   As tres colunas entram ESCALONADAS (o atraso vem por `style` no componente,
+   porque e por posicao): a informacao aparece em ordem de leitura em vez de
+   tudo no mesmo quadro. O `both` e o que faz o escalonamento existir — sem ele
+   a coluna atrasada fica visivel no estado final durante a espera. */
+.daily-pessoa-avante {
+  animation: daily-pessoa-avante 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.daily-pessoa-atras {
+  animation: daily-pessoa-atras 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  /* A direção do movimento é informação, mas quem pede menos movimento recebe
+     a troca seca: a posição na fila também está escrita ("3 de 11"). */
+  .daily-entra,
+  .daily-pessoa-avante,
+  .daily-pessoa-atras { animation: none; }
+}
+
+/* ── Troca de tema: o círculo que abre a partir do botão ─────────────────
+   Portado do Batelier (`Gerenciador De Bats`). A animação em si vive em
+   `lib/temaCircular.ts`; aqui ficam só as regras que o navegador precisa para
+   os retratos da View Transitions API.
+
+   `animation: none` DESLIGA O CRUZAMENTO PADRÃO. Sem isto o Chromium já faz um
+   fade entre o retrato velho e o novo, e o fade por baixo do círculo suja o
+   efeito — em vez de uma borda limpa correndo pela tela, vê-se a tela inteira
+   clareando ao mesmo tempo.
+
+   `mix-blend-mode: normal` pelo mesmo motivo: o padrão é `plus-lighter`, feito
+   para somar bem durante o cruzamento. Sem cruzamento, ele só estoura as cores
+   claras enquanto o círculo passa. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+/* O retrato NOVO fica por cima, e é ele que o círculo revela. Invertido, o
+   círculo viraria um buraco no tema antigo. */
+::view-transition-old(root) { z-index: 1; }
+::view-transition-new(root) { z-index: 2; }
+
+/* ── O interruptor que vira sol ou lua ───────────────────────────────────
+   Também do Batelier, com as medidas multiplicadas por 1,47 — lá o disco tem
+   15px numa barra de título de 32; aqui o cabeçalho tem 64 e comporta 22.
+
+   O TRUQUE DA LUA: não há dois ícones trocando. O sol é um NÚCLEO com raios em
+   volta; a lua é o MESMO núcleo com uma "mordida" — um segundo círculo, pintado
+   da cor do fundo, que cresce deslocado para o canto e come um pedaço. Como a
+   mordida usa a cor do cabeçalho, ela é invisível: o que se vê é o núcleo
+   virando crescente.
+
+   Por isso o botão NÃO tem fundo próprio. Se tivesse, a mordida teria de
+   acompanhar a cor dele em cada estado (repouso, hover, foco) — e no primeiro
+   esquecimento apareceria um círculo cinza no meio da lua. */
+.interruptor-tema__disco {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  /* 1.5s: o disco gira devagar enquanto o círculo do tema corre a tela (1.7s).
+     Os dois terminam quase juntos, e o giro parece a causa da troca. */
+  transition: transform 1.5s cubic-bezier(0.65, 0, 0.35, 1);
+}
+.interruptor-tema:hover .interruptor-tema__disco { transform: rotate(24deg); }
+.dark .interruptor-tema__disco { transform: rotate(-32deg); }
+.dark .interruptor-tema:hover .interruptor-tema__disco { transform: rotate(-8deg); }
+
+.interruptor-tema__nucleo {
+  position: absolute;
+  left: 3.5px;
+  top: 3.5px;
+  width: 15px;
+  height: 15px;
+  border-radius: 9999px;
+  background: var(--color-sol);
+  transition: background-color 1.5s cubic-bezier(0.65, 0, 0.35, 1);
+}
+.dark .interruptor-tema__nucleo { background: var(--color-lua); }
+
+.interruptor-tema__mordida {
+  position: absolute;
+  left: 3.5px;
+  top: 3.5px;
+  width: 15px;
+  height: 15px;
+  border-radius: 9999px;
+  /* A COR DO CABEÇALHO, e não uma cor fixa: é ela que faz a mordida sumir. */
+  background: var(--color-card);
+  transform: translate(4.5px, -4.5px) scale(0);
+  transition:
+    transform 1.5s cubic-bezier(0.65, 0, 0.35, 1),
+    background-color 1.5s cubic-bezier(0.65, 0, 0.35, 1);
+}
+.dark .interruptor-tema__mordida { transform: translate(4.5px, -4.5px) scale(1); }
+
+.interruptor-tema__raios {
+  position: absolute;
+  inset: 0;
+  opacity: 1;
+  transform: scale(1) rotate(0deg);
+  /* A opacidade some ANTES de o encolhimento terminar (1.1s contra 1.6s): os
+     raios desaparecem enquanto ainda recuam, em vez de encolherem visíveis até
+     virarem um ponto. */
+  transition: opacity 1.1s ease, transform 1.6s cubic-bezier(0.65, 0, 0.35, 1);
+}
+.dark .interruptor-tema__raios { opacity: 0; transform: scale(0.45) rotate(70deg); }
+
+.interruptor-tema__raio {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1.5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--color-sol);
+  margin-left: -0.75px;
+  margin-top: -2.5px;
+  transform-origin: 50% 50%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Quem pede menos movimento recebe o sol e a lua, sem o caminho entre eles.
+     O círculo do tema já é desligado em `lib/temaCircular.ts`. */
+  .interruptor-tema__disco,
+  .interruptor-tema__nucleo,
+  .interruptor-tema__mordida,
+  .interruptor-tema__raios { transition: none; }
+}
+
+/* ── Lista de itens separados por um filete ──────────────────────────────
+   Para listas em que cada linha É um item, e não um cartão dentro de outro
+   cartão. O painel já é a moldura; repetir borda e cantos em cada linha
+   empilha molduras e come altura à toa.
+
+   `* + *` PÕE O FILETE SÓ ENTRE OS ITENS: nada acima do primeiro nem abaixo do
+   último, que é o que "separador" quer dizer. Com `:not(:last-child)` sobraria
+   um traço solto embaixo quando a lista é rolável.
+
+   1px, e as mesmas cores do separador do cabeçalho — o `border-image` pinta o
+   degradê da marca, e como só a borda de cima tem espessura, é só ela que
+   aparece. A diferença é que este ESVANECE no fim, em vez de cruzar a linha
+   inteira. */
+.lista-separada > * + * {
+  border-top: 1px solid transparent;
+  border-image: var(--degrade-separador-esvanecido) 1;
+}
+
+/* ── Modal entrando e saindo ─────────────────────────────────────────────
+   O `Dialog` deste projeto fazia `if (!open) return null`: aparecia e sumia no
+   mesmo quadro. Animar a SAÍDA foi o que obrigou a mexer nele, porque nó
+   desmontado não anima — a mesma armadilha que `useTimelineRecolhivel` descreve,
+   e a razão de o desmonte agora esperar o `animationend`.
+
+   O modal nasce do CENTRO, um pouco menor e um pouco abaixo, e volta pelo mesmo
+   caminho. Não vem de uma borda porque não mora em nenhuma: ele é o assunto da
+   tela enquanto está aberto.
+
+   180ms para entrar e 140ms para sair. Saída mais curta de propósito — quem
+   fechou já decidiu, e esperar a animação de quem está indo embora é o tipo de
+   atraso que faz a interface parecer lenta. Curvas diferentes pelo mesmo motivo:
+   `(0.22, 1, 0.36, 1)` desacelera na chegada, `(0.4, 0, 1, 1)` acelera na
+   partida.
+
+   `scale` E `translateY` juntos, com pouca amplitude nos dois: só escala parece
+   um pop-up de anúncio, só deslocamento parece que o modal escorregou. */
+@keyframes modal-entra {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes modal-sai {
+  from { opacity: 1; transform: none; }
+  to   { opacity: 0; transform: translateY(8px) scale(0.97); }
+}
+.modal-entra {
+  animation: modal-entra 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.modal-sai {
+  animation: modal-sai 140ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  /* O modal que está saindo não recebe clique: nos 140ms finais ele ainda está
+     na tela, e um clique ali acertaria um botão de um diálogo já fechado. */
+  pointer-events: none;
+}
+
+/* O FUNDO ACOMPANHA, mas só no opacity. Animar o `backdrop-blur` custa caro e
+   o desfoque em transição aparece como um tremor na página inteira. */
+@keyframes modal-fundo-entra {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes modal-fundo-sai {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+.modal-fundo-entra {
+  animation: modal-fundo-entra 180ms ease-out both;
+}
+.modal-fundo-sai {
+  animation: modal-fundo-sai 140ms ease-in forwards;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Quem pede menos movimento não passa por aqui: o `Dialog` desmonta direto,
+     em JS, porque sem animação não há `animationend` e o modal ficaria preso
+     aberto para sempre. Estas regras são a segunda trava, para o caso de a
+     animação rodar mesmo assim. */
+  .modal-entra,
+  .modal-sai,
+  .modal-fundo-entra,
+  .modal-fundo-sai { animation: none; }
+  .modal-sai,
+  .modal-fundo-sai { opacity: 0; }
+}
+
+/* ── Etiqueta de setor ───────────────────────────────────────────────────
+   Todas do mesmo tamanho, conteúdo centrado, inicial maiúscula.
+
+   `min-width` e não `width`: um setor de nome longo precisa poder crescer, e
+   cortar o texto para manter a grade seria trocar informação por alinhamento.
+   O piso resolve o que incomodava — etiquetas de uma palavra curta ficavam
+   visivelmente menores que as vizinhas na mesma coluna.
+
+   `capitalize` só levanta a primeira letra de cada palavra; ele NÃO baixa o
+   resto, então um setor gravado como "RH" continua "RH" em vez de virar "Rh". */
+.etiqueta-setor {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 7.5rem;
+  text-align: center;
+  text-transform: capitalize;
 }

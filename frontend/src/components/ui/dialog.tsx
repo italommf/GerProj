@@ -9,48 +9,120 @@ interface DialogProps {
   children: React.ReactNode;
   /** Classes do wrapper externo (largura). Padrão: max-w-lg */
   containerClassName?: string;
-  /**
-   * Largura reservada à direita (px), ex. painel da timeline — o backdrop não cobre essa faixa.
-   * O conteúdo do modal permanece centralizado na tela inteira (50% / 50%), como sem reserva.
-   */
-  reserveRightPx?: number;
 }
 
- // Com reserveRightPx, o backdrop deixa a timeline à direita fora do escurecimento; o painel do modal usa o mesmo centro da viewport.
-const Dialog: React.FC<DialogProps> = ({ open, onOpenChange, children, containerClassName, reserveRightPx }) => {
-  if (!open) return null;
+/** Quem pediu menos movimento não recebe animação — e, sem animação, não há
+ *  `animationend`. Ver `fechar` abaixo. */
+function semMovimento() {
+  return !!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+}
 
-  const backdropStyle: React.CSSProperties =
-    reserveRightPx != null
-      ? { top: 0, left: 0, bottom: 0, right: reserveRightPx }
-      : { top: 0, left: 0, right: 0, bottom: 0 };
+/**
+ * Rede de segurança para o desmonte, em milissegundos.
+ *
+ * O fechamento espera o `animationend`. Se a animação não rodar por qualquer
+ * motivo que não seja `prefers-reduced-motion` — CSS que não carregou, aba em
+ * segundo plano que engaveta animações, o nó recebendo `display: none` de um
+ * ancestral —, o evento nunca chega e o modal fica PRESO ABERTO, cobrindo a tela
+ * com um backdrop que não sai. Um painel lateral travado é um incômodo; um modal
+ * travado impede de usar o sistema.
+ *
+ * Folga generosa sobre os 140ms da animação: aqui o objetivo é não ser
+ * alcançado no caminho normal.
+ */
+const PRAZO_MAXIMO_DA_SAIDA = 400;
 
-  const contentWrapperClassName =
-    reserveRightPx != null
-      ? cn('w-full px-4', containerClassName ?? 'max-w-lg')
-      : cn(
-          'fixed left-1/2 top-1/2 z-[60] w-full -translate-x-1/2 -translate-y-1/2 px-4',
-          containerClassName ?? 'max-w-lg',
-        );
+/**
+ * O BACKDROP COBRE A TELA INTEIRA, SEMPRE.
+ *
+ * Havia uma prop `reserveRightPx` que o encurtava pela direita, para "deixar a
+ * timeline fora do escurecimento". Ela não era necessária — o painel da timeline
+ * é `z-[60]` e o backdrop é `z-50`, então o painel já fica POR CIMA e nunca foi
+ * escurecido — e cobrava um preço visível: a faixa reservada tinha 488px e o
+ * painel ocupa 480, então sobravam tiras sem desfoque acima, abaixo e à direita
+ * dele, mostrando a página crua ao redor de um painel flutuante.
+ *
+ * ENTRA E SAI ANIMADO, e a saída é o que obrigou a estrutura abaixo.
+ *
+ * Antes era `if (!open) return null`: o modal aparecia e sumia no mesmo quadro.
+ * Animar a entrada seria trivial, mas a SAÍDA não: nó desmontado não anima, e
+ * desmontar no mesmo quadro em que a classe de saída entraria faz a animação
+ * nunca rodar. É a mesma armadilha documentada em `useTimelineRecolhivel`.
+ *
+ * Daí o estado interno: `open` é o que quem chama QUER, `renderizando` é o que
+ * está na tela. Quando `open` cai, o modal continua montado com a classe de
+ * saída, e só então desmonta.
+ */
+const Dialog: React.FC<DialogProps> = ({ open, onOpenChange, children, containerClassName }) => {
+  const [renderizando, setRenderizando] = React.useState(open);
+  const [saindo, setSaindo] = React.useState(false);
 
-  const contentWrapperStyle: React.CSSProperties | undefined =
-    reserveRightPx != null
-      ? {
-          position: 'fixed',
-          top: '50%',
-          left: '50%',
-          transform: 'translate(-50%, -50%)',
-          zIndex: 60,
-        }
-      : undefined;
+  React.useEffect(() => {
+    if (open) {
+      setRenderizando(true);
+      setSaindo(false);
+      return;
+    }
+    // Já estava fechado: nada a animar. Sem esta guarda, montar o componente
+    // com `open=false` dispararia uma saída de um modal que nunca apareceu.
+    if (!renderizando) return;
+
+    if (semMovimento()) {
+      setRenderizando(false);
+      return;
+    }
+    setSaindo(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  // A rede de segurança do desmonte. Vive num efeito próprio porque precisa ser
+  // cancelada quando o `animationend` chega primeiro — o caminho normal.
+  React.useEffect(() => {
+    if (!saindo) return;
+    const id = window.setTimeout(() => {
+      setSaindo(false);
+      setRenderizando(false);
+    }, PRAZO_MAXIMO_DA_SAIDA);
+    return () => window.clearTimeout(id);
+  }, [saindo]);
+
+  if (!renderizando) return null;
+
+  /**
+   * Fim da animação de SAÍDA — é aqui que o modal realmente desmonta.
+   *
+   * Duas armadilhas, as duas tratadas:
+   *
+   * 1. `animationend` BORBULHA. Qualquer filho animado (e o conteúdo dos modais
+   *    deste projeto anima: `card-entra`, `slot-entra`, e outros) dispararia
+   *    este handler e desmontaria o modal no meio da abertura. Daí a conferência
+   *    do alvo contra `currentTarget`.
+   * 2. A animação de ENTRADA também passa por aqui. Por isso só age com `saindo`.
+   */
+  const aoTerminarSaida = (e: React.AnimationEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget || !saindo) return;
+    setSaindo(false);
+    setRenderizando(false);
+  };
+
+  const contentWrapperClassName = cn(
+    'fixed left-1/2 top-1/2 z-[60] w-full -translate-x-1/2 -translate-y-1/2 px-4',
+    containerClassName ?? 'max-w-lg',
+    saindo ? 'modal-sai' : 'modal-entra',
+  );
 
   return (
     <>
       {createPortal(
         <div
-          className="fixed z-50 bg-black/50 backdrop-blur-sm"
-          style={backdropStyle}
-          onClick={() => onOpenChange(false)}
+          className={cn(
+            'fixed inset-0 z-50 bg-black/50 backdrop-blur-sm',
+            saindo ? 'modal-fundo-sai' : 'modal-fundo-entra',
+          )}
+          // Clicar no fundo de um modal que já está saindo não deve pedir outro
+          // fechamento: o `pointer-events: none` da classe de saída já barra,
+          // e a guarda existe para o caso de a animação não rodar.
+          onClick={() => { if (!saindo) onOpenChange(false); }}
           aria-hidden
         />,
         document.body
@@ -58,8 +130,8 @@ const Dialog: React.FC<DialogProps> = ({ open, onOpenChange, children, container
       {createPortal(
         <div
           className={contentWrapperClassName}
-          style={contentWrapperStyle}
           onClick={(e) => e.stopPropagation()}
+          onAnimationEnd={aoTerminarSaida}
         >
           {children}
         </div>,

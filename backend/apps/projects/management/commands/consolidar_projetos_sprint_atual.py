@@ -56,6 +56,12 @@ class Command(BaseCommand):
             sprint = (
                 Sprint.objects.filter(
                     finalizada=False,
+                    # `is_system=False`: a sprint sistêmica satisfaz "em
+                    # andamento" por construção (nunca finaliza, fechamento ~100
+                    # anos à frente) e seria eleita alvo quando não houvesse
+                    # sprint real aberta. Ela não é ciclo de trabalho e não tem
+                    # projeto duplicado para consolidar.
+                    is_system=False,
                     data_inicio__lte=agora,
                     fechamento_em__gt=agora,
                 )
@@ -159,7 +165,8 @@ class Command(BaseCommand):
                 canonical = Project.objects.select_for_update().get(pk=to_id)
                 other = Project.objects.select_for_update().get(pk=from_id)
                 merge_project_kanban_into(canonical, other)
-                updated = Card.objects.filter(projeto_id=from_id).update(projeto_id=to_id)
+                updated = Card.objects.filter(projeto_id=from_id).update(
+                    projeto_id=to_id, sprint_id=canonical.sprint_id)
                 self.stdout.write(f"MOV: projeto {from_id} -> {to_id} | cards atualizados: {updated}")
 
             # Deletes (somente se ainda estiverem sem cards depois dos moves)

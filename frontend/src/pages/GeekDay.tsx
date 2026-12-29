@@ -1,12 +1,25 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
 import confetti from 'canvas-confetti';
 import { useAuth } from '@/context/AuthContext';
+import { hasPermission } from '@/lib/permissions';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { geekdayService, type GeekDayUserStatus, type GeekDayDraw } from '@/services/geekdayService';
-import { Loader2, Check, RotateCcw, Trophy } from 'lucide-react';
+import { Input } from '@/components/ui/input';
+import { Checkbox } from '@/components/ui/checkbox';
+import { participaDoTrabalho } from '@/services/userService';
+import {
+  geekdayService,
+  geekdayGrupoService,
+  type GeekDayUserStatus,
+  type GeekDayDraw,
+  type GeekDayGrupo,
+  type GeekDayParticipante,
+} from '@/services/geekdayService';
+import {
+  Check, Loader2, RotateCcw, Settings2, Trophy, Users,
+} from 'lucide-react';
 import { formatDate } from '@/lib/dateUtils';
 import { cn } from '@/lib/utils';
 import { DatePicker } from '@/components/ui/date-picker';
@@ -37,6 +50,420 @@ import {
   sortableKeyboardCoordinates,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
+import { TelaComCarregamento } from '@/components/TelaComCarregamento';
+
+/** Mensagem de erro vinda da API. O backend do Geek Day já responde em
+ * português (`detail` ou erro de campo); o fallback só entra quando a falha é
+ * de rede e não há corpo nenhum para mostrar. */
+function extractApiError(err: unknown, fallback: string): string {
+  const data = (err as { response?: { data?: Record<string, unknown> } })?.response?.data;
+  if (data) {
+    const k = Object.keys(data)[0];
+    const v = k ? data[k] : undefined;
+    if (Array.isArray(v) && typeof v[0] === 'string') return v[0];
+    if (typeof v === 'string') return v;
+  }
+  return fallback;
+}
+
+type QuemParticipaDialogProps = {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Avisa a tela a cada mudança, para a roleta e as listas atualizarem sem
+   * o gestor precisar fechar o diálogo. */
+  onChanged: () => void;
+};
+
+/**
+ * Escolha de quem entra na roleta do Geek Day (RF11).
+ *
+ * A lista do Geek Day é única; o piso automático (ativo, não-admin, com acesso
+ * a sprints e cards) já filtra quem PODE ser sorteado. Este diálogo é o corte
+ * do gestor por cima: desmarcar alguém tira a pessoa da roleta e da coluna de
+ * disponíveis, sem apagar o que ela já apresentou. Pessoa nova entra marcada —
+ * é a lista de EXCLUÍDOS que fica guardada, para esquecer de incluir alguém
+ * nunca ser um erro silencioso.
+ *
+ * Vive num diálogo, e não na própria tela, porque a tela do sorteio ocupa a
+ * altura toda com a roleta e as duas listas. Exige `manage_geekday`; o
+ * endpoint também.
+ */
+function QuemParticipaDialog({ open, onOpenChange, onChanged }: QuemParticipaDialogProps) {
+  const [pessoas, setPessoas] = useState<GeekDayParticipante[]>([]);
+  const [loading, setLoading] = useState(true);
+  /** Ids com a chamada em andamento: trava só a linha mexida, não o diálogo. */
+  const [salvando, setSalvando] = useState<Set<string>>(new Set());
+  const [erro, setErro] = useState('');
+  const [busca, setBusca] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelado = false;
+    setLoading(true);
+    setErro('');
+    setBusca('');
+    void (async () => {
+      try {
+        const lista = await geekdayService.getParticipantes();
+        if (!cancelado) setPessoas(lista);
+      } catch (err) {
+        if (!cancelado) setErro(extractApiError(err, 'Não foi possível carregar a lista de participantes.'));
+      } finally {
+        if (!cancelado) setLoading(false);
+      }
+    })();
+    return () => { cancelado = true; };
+  }, [open]);
+
+  const alternar = async (pessoa: GeekDayParticipante, participa: boolean) => {
+    setErro('');
+    setSalvando((prev) => new Set(prev).add(pessoa.id));
+    try {
+      await geekdayService.definirParticipacao(pessoa.id, participa);
+      setPessoas((prev) => prev.map((p) => (p.id === pessoa.id ? { ...p, participa } : p)));
+      onChanged();
+    } catch (err) {
+      setErro(extractApiError(err, 'Não foi possível salvar. Tente de novo.'));
+    } finally {
+      setSalvando((prev) => {
+        const proximo = new Set(prev);
+        proximo.delete(pessoa.id);
+        return proximo;
+      });
+    }
+  };
+
+  const nomeDe = (p: GeekDayParticipante) =>
+    [p.first_name, p.last_name].filter(Boolean).join(' ') || p.username;
+
+  const visiveis = pessoas.filter((p) => {
+    const termo = busca.trim().toLowerCase();
+    return termo === '' || nomeDe(p).toLowerCase().includes(termo) || p.username.toLowerCase().includes(termo);
+  });
+  const dentro = pessoas.filter((p) => p.participa).length;
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange} containerClassName="max-w-lg">
+      <DialogContent onClose={() => onOpenChange(false)}>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Users className="h-5 w-5 text-[var(--color-primary)]" />
+            Quem participa do sorteio
+          </DialogTitle>
+          <DialogDescription>
+            Desmarque quem não deve entrar na roleta. Vale para os próximos sorteios — o que
+            a pessoa já apresentou continua no histórico.
+          </DialogDescription>
+        </DialogHeader>
+
+        {loading ? (
+          <div className="flex items-center justify-center py-10">
+            <Loader2 className="h-5 w-5 animate-spin text-[var(--color-muted-foreground)]" />
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <Input
+                value={busca}
+                onChange={(e) => setBusca(e.target.value)}
+                placeholder="Buscar pessoa..."
+                className="max-w-[240px]"
+              />
+              <span className="text-xs text-[var(--color-muted-foreground)]">
+                {dentro} de {pessoas.length} na roleta
+              </span>
+            </div>
+
+            <div className="max-h-[360px] overflow-y-auto rounded-lg border border-[var(--color-border)] divide-y divide-[var(--color-border)]">
+              {visiveis.length === 0 ? (
+                <p className="p-4 text-center text-sm text-[var(--color-muted-foreground)]">
+                  {pessoas.length === 0
+                    ? 'Ninguém atende aos requisitos para entrar na roleta.'
+                    : 'Ninguém encontrado.'}
+                </p>
+              ) : (
+                visiveis.map((p) => (
+                  <label
+                    key={p.id}
+                    className="flex cursor-pointer items-center gap-3 p-2.5 hover:bg-[var(--color-accent)]"
+                  >
+                    <Checkbox
+                      checked={p.participa}
+                      disabled={salvando.has(p.id)}
+                      onCheckedChange={(v) => void alternar(p, v)}
+                      aria-label={`${nomeDe(p)} participa do sorteio`}
+                    />
+                    <Avatar className="h-8 w-8">
+                      {p.profile_picture_url ? (
+                        <AvatarImage src={p.profile_picture_url} alt={nomeDe(p)} />
+                      ) : null}
+                      <AvatarFallback className="bg-[var(--color-muted)] text-[var(--color-muted-foreground)] text-xs">
+                        {p.first_name?.charAt(0) || p.username.charAt(0)}
+                      </AvatarFallback>
+                    </Avatar>
+                    <div className="min-w-0 flex-1">
+                      <p className={cn('truncate text-sm font-medium', !p.participa && 'text-[var(--color-muted-foreground)] line-through')}>
+                        {nomeDe(p)}
+                      </p>
+                      <p className="truncate text-xs text-[var(--color-muted-foreground)]">
+                        {getRoleDisplayName(p.role)}
+                      </p>
+                    </div>
+                    {salvando.has(p.id) && (
+                      <Loader2 className="h-4 w-4 animate-spin text-[var(--color-muted-foreground)]" />
+                    )}
+                  </label>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {erro && <p className="mt-3 text-sm text-[var(--color-destructive)]">{erro}</p>}
+
+        <DialogFooter className="mt-6 gap-2 sm:gap-2">
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            Fechar
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+
+/* ─── Helpers puros, no escopo do módulo ───────────────────────────────
+   Estavam dentro de `GeekDay`, recriados a cada render sem precisar: não
+   leem estado nenhum. Subiram junto com os dois componentes de arrasto, que
+   dependiam deles — um componente de módulo não enxerga o corpo da função.
+   ───────────────────────────────────────────────────────────────────── */
+const getRoleDisplayName = (role: string): string => {
+  switch (role) {
+    case 'supervisor':
+      return 'Supervisor';
+    case 'gerente':
+      return 'Gerente de Projeto';
+    case 'desenvolvedor':
+      return 'Desenvolvedor';
+    case 'dados':
+      return 'Dados';
+    case 'processos':
+      return 'Processos';
+    case 'admin':
+      return 'Admin';
+    default:
+      return role.charAt(0).toUpperCase() + role.slice(1);
+  }
+};
+
+const getUserDisplayName = (user: GeekDayUserStatus) => {
+  if (user.first_name && user.last_name) {
+    return `${user.first_name} ${user.last_name}`;
+  } else if (user.first_name) {
+    return user.first_name;
+  } else if (user.last_name) {
+    return user.last_name;
+  }
+  return user.username;
+};
+
+/** Rótulo do cargo para exibir. Prefere o `role_display` que o backend já
+ * manda pronto (vem do catálogo, então cobre cargos criados pelo admin); o
+ * mapa fixo abaixo é só retaguarda. O CODENAME (`role`) continua sendo o que
+ * decide cor e ordem na roleta. */
+const rotuloCargo = (u: GeekDayUserStatus): string =>
+  u.role_display || getRoleDisplayName(u.role || 'desenvolvedor');
+
+
+/* ─── Os dois componentes de arrasto, NO ESCOPO DO MÓDULO ─────────────────
+
+   Eles viviam dentro do corpo de `GeekDay`, como arrow functions. Isso os
+   recriava a cada render: o `type` do elemento React mudava, e o React
+   DESTRUÍA e REMONTAVA as duas listas inteiras em vez de atualizá-las.
+
+   Duas consequências, e a segunda é correção e não estética:
+
+   1. `handleDragStart` chama `setActiveId` e `setDragging` — ou seja, o próprio
+      ato de pegar um card dispara um render, e portanto a remontagem. Cada item
+      está embrulhado em `.card-entra`, que é `backwards` e mantém opacity 0
+      durante todo o atraso. Nó novo = a animação recomeça: as duas colunas
+      apagavam e voltavam em onda por até ~750ms NO INSTANTE em que o dedo
+      segurava o card. De novo ao soltar, e uma terceira vez quando o `setUsers`
+      chegava.
+
+   2. O scroller com `overflow-y-auto` vive dentro de `DroppableList`. Nó DOM
+      novo significa `scrollTop` de volta a zero: numa lista rolada, ela saltava
+      para o topo no mesmo quadro do "pegar". O card de origem saía de debaixo do
+      cursor e o `closestCorners` passava a enxergar outros alvos — o card podia
+      ser solto no lugar errado.
+
+   O arrasto em si sobrevivia à remontagem (o dnd-kit guarda o último nó em
+   `useCachedNode` e congela o rect do invólucro), por isso o sintoma era visual
+   e de precisão de destino, e não "o arrasto não funciona".
+   ───────────────────────────────────────────────────────────────────────── */
+
+const DraggableUserCard = ({
+  user,
+  isSorted,
+  isSupervisor,
+}: {
+  user: GeekDayUserStatus;
+  isSorted: boolean;
+  /** Vem por prop porque este componente saiu de dentro de `GeekDay`: no
+   *  escopo do módulo ele não enxerga mais o corpo daquela função. */
+  isSupervisor: boolean;
+}) => {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ 
+    id: user.id, 
+    disabled: !isSupervisor 
+  });
+
+  const style = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.5 : 1,
+  };
+
+  const canDrag = isSupervisor;
+
+  if (isSorted) {
+    return (
+      <div
+        ref={setNodeRef}
+        style={style}
+        {...attributes}
+        {...listeners}
+        className={cn(
+          "rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] hover:bg-[var(--color-accent)] transition-colors",
+          !canDrag ? 'opacity-50 cursor-not-allowed' : 'cursor-move'
+        )}
+      >
+        <CardContent className="flex items-center gap-3 p-[10px]">
+          <Avatar className="h-[40px] w-[40px]">
+            {user.profile_picture_url ? (
+              <AvatarImage src={user.profile_picture_url} alt={getUserDisplayName(user)} />
+            ) : null}
+            <AvatarFallback className="bg-[var(--color-muted)] text-[var(--color-muted-foreground)]">
+              {user.first_name?.charAt(0) || user.username?.charAt(0) || 'U'}
+            </AvatarFallback>
+          </Avatar>
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <p className="font-medium text-sm truncate text-green-500">
+                {getUserDisplayName(user)}
+              </p>
+              <Check className="h-4 w-4 text-green-500 shrink-0" strokeWidth={3} />
+            </div>
+            <p className="text-xs text-green-500 truncate">
+              {rotuloCargo(user)}
+            </p>
+            {/* Está aqui só por causa do sorteio DESTE ciclo: não participa
+                mais do trabalho, então pode sair da lista mas não volta para
+                a fila. Sem esta linha o gestor arrastaria o card de volta e
+                o veria sumir, sem entender o porquê. */}
+            {!participaDoTrabalho(user) && (
+              <p className="text-[11px] text-[var(--color-muted-foreground)] truncate">
+                Não participa do sorteio — arraste para desfazer
+              </p>
+            )}
+          </div>
+        </CardContent>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={style}
+      {...attributes}
+      {...listeners}
+      className={cn(
+        "rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] text-[var(--color-card-foreground)] shadow hover:shadow-md transition-shadow",
+        !canDrag ? 'opacity-50 cursor-not-allowed' : 'cursor-move'
+      )}
+    >
+      <CardContent className="flex items-center gap-3 p-4">
+        <Avatar className="h-[40px] w-[40px]">
+          {user.profile_picture_url ? (
+            <AvatarImage src={user.profile_picture_url} alt={getUserDisplayName(user)} />
+          ) : null}
+          <AvatarFallback className="bg-[var(--color-muted)] text-[var(--color-muted-foreground)]">
+            {user.first_name?.charAt(0) || user.username?.charAt(0) || 'U'}
+          </AvatarFallback>
+        </Avatar>
+        <div className="flex-1 min-w-0">
+          <p className="font-medium text-sm truncate">
+            {getUserDisplayName(user)}
+          </p>
+          <p className="text-xs text-[var(--color-muted-foreground)] truncate">
+            {rotuloCargo(user)}
+          </p>
+        </div>
+      </CardContent>
+    </div>
+  );
+};
+
+// Componente de área droppable
+const DroppableList = ({
+  id,
+  title,
+  count,
+  children,
+  isEmpty,
+  isSupervisor,
+}: {
+  id: string;
+  title: string;
+  count: number;
+  children: React.ReactNode;
+  isEmpty: boolean;
+  /** Vem por prop porque este componente saiu de dentro de `GeekDay`: no
+   *  escopo do módulo ele não enxerga mais o corpo daquela função. */
+  isSupervisor: boolean;
+}) => {
+  const { setNodeRef, isOver } = useDroppable({ 
+    id,
+    disabled: !isSupervisor
+  });
+
+  return (
+    <Card 
+      ref={setNodeRef} 
+      className={cn(
+        "flex flex-col min-h-0 h-full",
+        isOver && isSupervisor ? 'ring-2 ring-[var(--color-primary)]' : ''
+      )}
+    >
+      <CardHeader className="shrink-0 pb-3">
+        <CardTitle className="text-base">{title} ({count})</CardTitle>
+      </CardHeader>
+      <CardContent className="flex-1 min-h-0 overflow-hidden pt-0">
+        <div className="space-y-1 h-full overflow-y-auto pr-2">
+          {isEmpty ? (
+            <div className="flex flex-col items-center justify-center py-8 text-center">
+              <p className="text-sm text-[var(--color-muted-foreground)]">
+                {id === 'available-list' 
+                  ? 'Todos os usuários já foram sorteados!'
+                  : 'Nenhum usuário sorteado ainda'}
+              </p>
+            </div>
+          ) : (
+            children
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+};
 
 export default function GeekDay() {
   const { user } = useAuth();
@@ -45,6 +472,9 @@ export default function GeekDay() {
   const [historico, setHistorico] = useState<GeekDayDraw[]>([]);
   const [loading, setLoading] = useState(true);
   const [isSpinning, setIsSpinning] = useState(false);
+  /** Roleta em primeiro plano durante o sorteio. Entra ANTES do giro e sai
+   *  quando o resultado é confirmado — ver `handleSpin`/`handleSpinEnd`. */
+  const [roletaEmDestaque, setRoletaEmDestaque] = useState(false);
   const [winner, setWinner] = useState<GeekDayUserStatus | null>(null);
   const [showWinnerDialog, setShowWinnerDialog] = useState(false);
   const [showResetDialog, setShowResetDialog] = useState(false);
@@ -53,13 +483,23 @@ export default function GeekDay() {
   const [winnerPresentationDate, setWinnerPresentationDate] = useState<string>('');
   const [activeId, setActiveId] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  /** O grupo do Geek Day. Desde o RF11 é um só para a empresa; a tela só
+   * precisa dele para mostrar o ciclo corrente. */
+  const [meuGrupo, setMeuGrupo] = useState<GeekDayGrupo | null>(null);
+  const [showParticipantesDialog, setShowParticipantesDialog] = useState(false);
   const wheelRef = useRef<PrizeWheelRef>(null);
   const confettiFiredRef = useRef(false);
   const winnerAvatarRef = useRef<HTMLDivElement>(null);
 
-  const isSupervisor = user?.role === 'supervisor' || user?.role === 'admin';
-  const isGestor = user?.role === 'supervisor' || user?.role === 'gerente' || user?.role === 'admin';
-  const canReset = user?.role === 'supervisor' || user?.role === 'gerente' || user?.role === 'admin';
+  // As 3 flags abaixo controlavam ações distintas (arrastar cards, girar a
+  // roleta, resetar) com listas de cargos ligeiramente diferentes entre si —
+  // mas o backend sempre usou a MESMA regra (supervisor/gerente/admin) pras
+  // 4 ações equivalentes. Unificadas na permissão granular `manage_geekday`,
+  // que reflete exatamente essa regra (editável por usuário na tela de
+  // Gerenciamento de Usuários).
+  const isSupervisor = hasPermission(user, 'manage_geekday');
+  const isGestor = hasPermission(user, 'manage_geekday');
+  const canReset = hasPermission(user, 'manage_geekday');
 
   const sensors = useSensors(
     useSensor(PointerSensor),
@@ -67,6 +507,20 @@ export default function GeekDay() {
       coordinateGetter: sortableKeyboardCoordinates,
     })
   );
+
+  /** `meu` devolve o grupo único (e o cria se a base ainda não tem nenhum),
+   * por isso a tela sempre tem ciclo para mostrar. */
+  const recarregarGrupo = async () => {
+    try {
+      setMeuGrupo(await geekdayGrupoService.meu());
+    } catch (error: any) {
+      console.error('Erro ao carregar o grupo do Geek Day:', error);
+    }
+  };
+
+  useEffect(() => {
+    void recarregarGrupo();
+  }, []);
 
   useEffect(() => {
     loadData();
@@ -185,11 +639,21 @@ export default function GeekDay() {
     }
   };
 
+  /** Está na FILA quem ainda não foi sorteado no ciclo E participa do trabalho.
+   *
+   * O segundo teste é o "visitante não é sorteado". O backend já não manda
+   * visitante nenhum que não tenha sorteio no ciclo, mas manda o que JÁ foi
+   * sorteado — senão não haveria card para arrastar de volta e desfazer. Esse
+   * fica só em "Já Sorteados": desmarcá-lo é permitido, recolocá-lo na fila
+   * não. Repetir o critério aqui também evita que afrouxar o backend um dia
+   * devolva o visitante à roleta em silêncio. */
+  const estaNaFila = (u: GeekDayUserStatus) => !u.ja_sorteado && participaDoTrabalho(u);
+
   // Converter usuários disponíveis em setores para a roleta
   // Ordena por role para agrupar cores similares
   const getSectors = (): Sector[] => {
-    const availableUsers = users.filter(u => !u.ja_sorteado);
-    
+    const availableUsers = users.filter(estaNaFila);
+
     // A biblioteca requer entre 2 e 24 setores
     if (availableUsers.length === 0 || availableUsers.length < 2) {
       return [];
@@ -231,6 +695,7 @@ export default function GeekDay() {
 
   const handleSpinEnd = (sector: Sector) => {
     setIsSpinning(false);
+    setRoletaEmDestaque(false);
     
     // Encontrar o usuário correspondente ao setor sorteado pela roleta
     const usuarioSorteado = users.find(u => String(u.id) === String(sector.id));
@@ -244,11 +709,32 @@ export default function GeekDay() {
   };
 
   const handleSpin = () => {
-    if (wheelRef.current && !isSpinning && sectors.length > 0) {
-      // Apenas girar a roleta - o resultado será definido quando parar
-      wheelRef.current.spin();
-    }
+    if (!wheelRef.current || isSpinning || sectors.length === 0) return;
+    // SÓ EXPANDE AQUI. Quem dispara o giro é o fim da transição de tamanho
+    // (`onTransitionEnd` no elemento da roleta): girar junto com o movimento
+    // somaria duas animações no mesmo instante e a roleta pareceria tremer.
+    setRoletaEmDestaque(true);
   };
+
+  /** Chamado quando a expansão termina. É daqui que o giro parte. */
+  const iniciarGiroAposExpandir = useCallback(() => {
+    if (isSpinning || !wheelRef.current) return;
+    wheelRef.current.spin();
+  }, [isSpinning]);
+
+  // REDE DE SEGURANÇA, E NÃO REDUNDÂNCIA.
+  //
+  // O giro parte do `transitionend` da expansão — mas quem tem
+  // `prefers-reduced-motion` recebe `transition: none`, e aí o evento NUNCA
+  // dispara: sem isto, o sorteio simplesmente não aconteceria para essas
+  // pessoas, e o botão pareceria quebrado. O tempo é folgado de propósito
+  // (maior que os 320ms da transição), então em uso normal quem chega primeiro
+  // é sempre o evento; a guarda de `isSpinning` impede o giro em dobro.
+  useEffect(() => {
+    if (!roletaEmDestaque) return;
+    const t = window.setTimeout(iniciarGiroAposExpandir, 450);
+    return () => window.clearTimeout(t);
+  }, [roletaEmDestaque, iniciarGiroAposExpandir]);
 
   const handleConfirmWinner = async () => {
     if (!winner || confirmingWinner) return;
@@ -259,7 +745,7 @@ export default function GeekDay() {
       const resultado = await geekdayService.marcarComoSorteado(
         String(winner.id),
         'Sorteado pela roleta',
-        winnerPresentationDate || null
+        winnerPresentationDate || null,
       );
       console.log('Sorteio confirmado no backend:', resultado);
       
@@ -303,6 +789,9 @@ export default function GeekDay() {
       await geekdayService.resetarSorteios();
       setShowResetDialog(false);
       setWinner(null);
+      // A tela mostra o número do ciclo: recarregar o grupo evita exibir o
+      // ciclo anterior até o próximo refresh.
+      await recarregarGrupo();
       loadData();
     } catch (error: any) {
       console.error('Erro ao resetar sorteios:', error);
@@ -392,7 +881,9 @@ export default function GeekDay() {
     try {
       if (isTargetSorted) {
         // Marcar como sorteado
-        await geekdayService.marcarComoSorteado(String(draggedUser.id), 'Movido manualmente pelo supervisor');
+        await geekdayService.marcarComoSorteado(
+          String(draggedUser.id), 'Movido manualmente pelo supervisor', null,
+        );
       } else if (isTargetAvailable) {
         // Desmarcar como sorteado
         await geekdayService.desmarcarComoSorteado(String(draggedUser.id));
@@ -419,175 +910,10 @@ export default function GeekDay() {
   };
 
   // Componente de card arrastável
-  const DraggableUserCard = ({ user, isSorted }: { user: GeekDayUserStatus; isSorted: boolean }) => {
-    const {
-      attributes,
-      listeners,
-      setNodeRef,
-      transform,
-      transition,
-      isDragging,
-    } = useSortable({ 
-      id: user.id, 
-      disabled: !isSupervisor 
-    });
 
-    const style = {
-      transform: CSS.Transform.toString(transform),
-      transition,
-      opacity: isDragging ? 0.5 : 1,
-    };
 
-    const canDrag = isSupervisor;
 
-    if (isSorted) {
-      return (
-        <div
-          ref={setNodeRef}
-          style={style}
-          {...attributes}
-          {...listeners}
-          className={cn(
-            "rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] hover:bg-[var(--color-accent)] transition-colors",
-            !canDrag ? 'opacity-50 cursor-not-allowed' : 'cursor-move'
-          )}
-        >
-          <CardContent className="flex items-center gap-3 p-4">
-            <Avatar className="h-[40px] w-[40px]">
-              {user.profile_picture_url ? (
-                <AvatarImage src={user.profile_picture_url} alt={getUserDisplayName(user)} />
-              ) : null}
-              <AvatarFallback className="bg-[var(--color-muted)] text-[var(--color-muted-foreground)]">
-                {user.first_name?.charAt(0) || user.username?.charAt(0) || 'U'}
-              </AvatarFallback>
-            </Avatar>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2">
-                <p className="font-medium text-sm truncate text-green-500">
-                  {getUserDisplayName(user)}
-                </p>
-                <Check className="h-4 w-4 text-green-500 shrink-0" strokeWidth={3} />
-              </div>
-              <p className="text-xs text-green-500 truncate">
-                {getRoleDisplayName(user.role || 'desenvolvedor')}
-              </p>
-            </div>
-          </CardContent>
-        </div>
-      );
-    }
 
-    return (
-      <div
-        ref={setNodeRef}
-        style={style}
-        {...attributes}
-        {...listeners}
-        className={cn(
-          "rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] text-[var(--color-card-foreground)] shadow hover:shadow-md transition-shadow",
-          !canDrag ? 'opacity-50 cursor-not-allowed' : 'cursor-move'
-        )}
-      >
-        <CardContent className="flex items-center gap-3 p-4">
-          <Avatar className="h-[40px] w-[40px]">
-            {user.profile_picture_url ? (
-              <AvatarImage src={user.profile_picture_url} alt={getUserDisplayName(user)} />
-            ) : null}
-            <AvatarFallback className="bg-[var(--color-muted)] text-[var(--color-muted-foreground)]">
-              {user.first_name?.charAt(0) || user.username?.charAt(0) || 'U'}
-            </AvatarFallback>
-          </Avatar>
-          <div className="flex-1 min-w-0">
-            <p className="font-medium text-sm truncate">
-              {getUserDisplayName(user)}
-            </p>
-            <p className="text-xs text-[var(--color-muted-foreground)] truncate">
-              {getRoleDisplayName(user.role || 'desenvolvedor')}
-            </p>
-          </div>
-        </CardContent>
-      </div>
-    );
-  };
-
-  // Componente de área droppable
-  const DroppableList = ({ 
-    id, 
-    title, 
-    count, 
-    children, 
-    isEmpty 
-  }: { 
-    id: string; 
-    title: string; 
-    count: number; 
-    children: React.ReactNode;
-    isEmpty: boolean;
-  }) => {
-    const { setNodeRef, isOver } = useDroppable({ 
-      id,
-      disabled: !isSupervisor
-    });
-
-    return (
-      <Card 
-        ref={setNodeRef} 
-        className={cn(
-          "flex flex-col min-h-0 h-full",
-          isOver && isSupervisor ? 'ring-2 ring-[var(--color-primary)]' : ''
-        )}
-      >
-        <CardHeader className="shrink-0 pb-3">
-          <CardTitle className="text-base">{title} ({count})</CardTitle>
-        </CardHeader>
-        <CardContent className="flex-1 min-h-0 overflow-hidden pt-0">
-          <div className="space-y-2 h-full overflow-y-auto pr-2">
-            {isEmpty ? (
-              <div className="flex flex-col items-center justify-center py-8 text-center">
-                <p className="text-sm text-[var(--color-muted-foreground)]">
-                  {id === 'available-list' 
-                    ? 'Todos os usuários já foram sorteados!'
-                    : 'Nenhum usuário sorteado ainda'}
-                </p>
-              </div>
-            ) : (
-              children
-            )}
-          </div>
-        </CardContent>
-      </Card>
-    );
-  };
-
-  const getUserDisplayName = (user: GeekDayUserStatus) => {
-    if (user.first_name && user.last_name) {
-      return `${user.first_name} ${user.last_name}`;
-    } else if (user.first_name) {
-      return user.first_name;
-    } else if (user.last_name) {
-      return user.last_name;
-    }
-    return user.username;
-  };
-
-  const getRoleDisplayName = (role: string): string => {
-    switch (role) {
-      case 'supervisor':
-        return 'Supervisor';
-      case 'gerente':
-        return 'Gerente de Projeto';
-      case 'desenvolvedor':
-        return 'Desenvolvedor';
-      case 'dados':
-        return 'Dados';
-      case 'processos':
-        return 'Processos';
-      case 'admin':
-        return 'Admin';
-      default:
-        return role.charAt(0).toUpperCase() + role.slice(1);
-    }
-  };
 
   const getUserInitials = (user: GeekDayUserStatus) => {
     if (user.first_name && user.last_name) {
@@ -600,25 +926,41 @@ export default function GeekDay() {
     return user.username.substring(0, 2).toUpperCase();
   };
 
-  const availableUsers = users.filter(u => !u.ja_sorteado);
+  const availableUsers = users.filter(estaNaFila);
   const sortedUsers = users.filter(u => u.ja_sorteado);
   const sectors = getSectors();
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-[var(--color-primary)]" />
-      </div>
-    );
-  }
+  // A biblioteca da roleta exige de 2 a 24 fatias. Com o Geek Day por grupo de
+  // setores isso passou a acontecer bem mais (grupo pequeno, ou fila quase no
+  // fim), então só a ROLETA some — as listas continuam na tela para o gestor
+  // marcar quem falta arrastando.
+  const roletaIndisponivel = sectors.length < 2;
 
   return (
-    <div className="flex flex-col h-[calc(100vh-128px)] space-y-[24px]">
-      <div>
-        <h1 className="text-2xl font-bold text-[var(--color-foreground)]">Geek Day</h1>
-        <p className="text-sm text-[var(--color-muted-foreground)] mt-1">
-          Sistema de sorteio para o Geek Day
-        </p>
+    <TelaComCarregamento carregando={loading} mensagem="Carregando Geek Day…" className="flex flex-col h-[calc(100vh-128px)] space-y-[24px]">
+      <div className="shrink-0">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-2xl font-bold text-[var(--color-foreground)]">Geek Day</h1>
+            <p className="text-sm text-[var(--color-muted-foreground)] mt-1">
+              Sorteio único da empresa
+              {meuGrupo ? <> — ciclo atual: {meuGrupo.current_cycle}</> : null}
+            </p>
+          </div>
+
+          {/* Escolha de quem entra na roleta: só para quem administra o ritual. */}
+          {isGestor && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-2"
+              onClick={() => setShowParticipantesDialog(true)}
+            >
+              <Settings2 className="h-4 w-4" />
+              Quem participa
+            </Button>
+          )}
+        </div>
       </div>
 
       {/* Tabs */}
@@ -666,40 +1008,96 @@ export default function GeekDay() {
       {activeTab === 'sorteio' && (
         <div className="flex-1 min-h-0 flex flex-col">
           {/* Área de sorteio */}
-          <Card className="flex-1 min-h-0 flex flex-col">
+          <Card className="card-entra flex-1 min-h-0 flex flex-col">
             <CardContent className="flex-1 min-h-0 overflow-hidden p-6">
-              {sectors.length >= 2 ? (
+              {users.length > 0 ? (
                 <div className="grid grid-cols-1 lg:grid-cols-5 gap-6 h-full">
                   {/* Coluna esquerda: Roleta */}
                   <div className="lg:col-span-2 flex flex-col items-center justify-center space-y-3 h-full min-h-0">
                     <div className="w-full flex-1 flex items-center justify-center min-h-0 relative">
-                      <div className="w-full max-w-lg h-full max-h-[500px] aspect-square relative rounded-2xl overflow-hidden roulette-wrapper">
-                        <PrizeWheel
-                          ref={wheelRef}
-                          sectors={sectors}
-                          onSpinStart={handleSpinStart}
-                          onSpinEnd={handleSpinEnd}
-                          duration={4}
-                          minSpins={5}
-                          maxSpins={8}
-                          wheelColors={getWheelColors()}
-                          textColor="#ffffff"
-                          textFontSize={16}
-                        />
-                        {/* Overlay escuro quando não está sorteando */}
-                        {!isSpinning && (
+                      {/* Fundo desfocado do sorteio. Fica FORA do elemento da
+                          roleta para não desfocá-la também. */}
+                      {roletaEmDestaque && <div className="roleta-destaque-fundo" />}
+                      <div
+                        onAnimationEnd={(e) => {
+                          // Só a animação de ENTRADA dispara o giro. O filtro
+                          // pelo nome existe porque este elemento também recebe
+                          // a cascata `.card-entra` no carregamento da página —
+                          // sem ele, a roleta giraria sozinha ao abrir a tela.
+                          if (e.animationName.includes('roleta-destaque-entra')) {
+                            iniciarGiroAposExpandir();
+                          }
+                        }}
+                        className={cn(
+                        // A ALTURA manda, e a largura acompanha.
+                        //
+                        // Antes eram `w-full` E `h-full` junto com
+                        // `aspect-square`: os tres brigam, a caixa ficava mais
+                        // LARGA que alta, a roleta era dimensionada pela
+                        // largura e o `overflow-hidden` cortava o circulo em
+                        // baixo. Com a altura mandando (`h-full` + `w-auto`), o
+                        // quadrado sempre cabe na vertical; `max-w-full` cobre
+                        // o caso oposto, de uma coluna estreita demais.
+                        "h-full max-h-[500px] w-auto max-w-full aspect-square relative rounded-2xl overflow-hidden roulette-wrapper",
+                        roletaIndisponivel && "bg-[var(--color-muted)]",
+                        roletaEmDestaque && "roleta-em-destaque",
+                      )}>
+                        {!roletaIndisponivel && (
+                          <PrizeWheel
+                            ref={wheelRef}
+                            sectors={sectors}
+                            onSpinStart={handleSpinStart}
+                            onSpinEnd={handleSpinEnd}
+                            duration={4}
+                            minSpins={5}
+                            maxSpins={8}
+                            wheelColors={getWheelColors()}
+                            textColor="#ffffff"
+                            textFontSize={16}
+                          />
+                        )}
+                        {/* Overlay escuro quando não está sorteando. Some
+                            durante a expansão: manter o botão sobre a roleta
+                            enquanto ela cresce faz a cena parecer travada. */}
+                        {!isSpinning && !roletaEmDestaque && (
                           <div className="absolute inset-0 bg-black/60 rounded-2xl flex items-center justify-center z-10 backdrop-blur-sm">
-                            {/* Botão de sorteio sobreposto */}
-                            {isGestor && (
-                              <Button
-                                onClick={handleSpin}
-                                disabled={isSpinning || availableUsers.length < 2}
-                                size="lg"
-                                className="gap-2 shadow-lg"
-                              >
-                                <Trophy className="h-5 w-5" />
-                                Girar Roleta
-                              </Button>
+                            {roletaIndisponivel ? (
+                              <div className="text-center p-6">
+                                <p className="text-white font-semibold text-lg mb-2">
+                                  {availableUsers.length === 0
+                                    ? 'Todos já foram sorteados neste grupo!'
+                                    : 'Falta só 1 participante na fila.'}
+                                </p>
+                                <p className="text-white/80 text-sm mb-4">
+                                  {availableUsers.length === 0
+                                    ? 'Use "Resetar Sorteios" para abrir um novo ciclo — o histórico é preservado.'
+                                    : 'A roleta precisa de pelo menos 2 na fila. Marque quem falta arrastando o card para "Já Sorteados".'}
+                                </p>
+                                {canReset && availableUsers.length === 0 && (
+                                  <Button
+                                    variant="default"
+                                    size="lg"
+                                    onClick={() => setShowResetDialog(true)}
+                                    className="gap-2 shadow-lg"
+                                  >
+                                    <RotateCcw className="h-5 w-5" />
+                                    Resetar Sorteios
+                                  </Button>
+                                )}
+                              </div>
+                            ) : (
+                              /* Botão de sorteio sobreposto */
+                              isGestor && (
+                                <Button
+                                  onClick={handleSpin}
+                                  disabled={isSpinning || availableUsers.length < 2}
+                                  size="lg"
+                                  className="gap-2 shadow-lg"
+                                >
+                                  <Trophy className="h-5 w-5" />
+                                  Girar Roleta
+                                </Button>
+                              )
                             )}
                           </div>
                         )}
@@ -735,9 +1133,19 @@ export default function GeekDay() {
                           title="Participantes"
                           count={availableUsers.length}
                           isEmpty={availableUsers.length === 0}
+                          isSupervisor={isSupervisor}
                         >
-                          {availableUsers.map((user) => (
-                            <DraggableUserCard key={user.id} user={user} isSorted={false} />
+                          {availableUsers.map((user, iEntrada) => (
+                            // Invólucro: o card é arrastável e o nó dele
+                            // recebe transform do dnd — animar ali o faria
+                            // escapar do dedo.
+                            <div
+                              key={user.id}
+                              className="card-entra"
+                              style={{ animationDelay: `${60 + Math.min(iEntrada, 6) * 45}ms` }}
+                            >
+                              <DraggableUserCard user={user} isSorted={false} isSupervisor={isSupervisor} />
+                            </div>
                           ))}
                         </DroppableList>
 
@@ -747,9 +1155,19 @@ export default function GeekDay() {
                           title="Já Sorteados"
                           count={sortedUsers.length}
                           isEmpty={sortedUsers.length === 0}
+                          isSupervisor={isSupervisor}
                         >
-                          {sortedUsers.map((user) => (
-                            <DraggableUserCard key={user.id} user={user} isSorted={true} />
+                          {sortedUsers.map((user, iEntrada) => (
+                            // Invólucro: o card é arrastável e o nó dele
+                            // recebe transform do dnd — animar ali o faria
+                            // escapar do dedo.
+                            <div
+                              key={user.id}
+                              className="card-entra"
+                              style={{ animationDelay: `${60 + Math.min(iEntrada, 6) * 45}ms` }}
+                            >
+                              <DraggableUserCard user={user} isSorted={true} isSupervisor={isSupervisor} />
+                            </div>
                           ))}
                         </DroppableList>
                       </div>
@@ -781,26 +1199,31 @@ export default function GeekDay() {
                   </div>
                 </div>
                   ) : (
+                    /* Ninguém na roleta: o roster é montado pelo piso automático
+                       (ativo, não-admin, com acesso a sprints e cards) menos
+                       quem o gestor tirou em "Quem participa". */
                     <div className="flex flex-col items-center justify-center h-full min-h-0">
                       <div className="w-full max-w-lg h-full max-h-[500px] aspect-square relative rounded-2xl overflow-hidden roulette-wrapper bg-[var(--color-muted)] flex items-center justify-center">
                         {/* Overlay escuro com mensagem */}
                         <div className="absolute inset-0 bg-black/60 rounded-2xl flex items-center justify-center z-10 backdrop-blur-sm">
                           <div className="text-center p-6">
                             <p className="text-white font-semibold text-lg mb-2">
-                              Todos os usuários já foram sorteados!
+                              Ainda não há ninguém na roleta.
                             </p>
                             <p className="text-white/80 text-sm mb-4">
-                              Use o botão "Resetar Sorteios" para permitir novos sorteios.
+                              Participa do sorteio quem trabalha em sprints, projetos e cards
+                              e não foi tirado da roleta — quem só assiste ao Geek Day não entra.
+                              {isGestor && ' Use "Quem participa" para conferir a lista.'}
                             </p>
-                            {canReset && (
+                            {isGestor && (
                               <Button
                                 variant="default"
                                 size="lg"
-                                onClick={() => setShowResetDialog(true)}
+                                onClick={() => setShowParticipantesDialog(true)}
                                 className="gap-2 shadow-lg"
                               >
-                                <RotateCcw className="h-5 w-5" />
-                                Resetar Sorteios
+                                <Settings2 className="h-5 w-5" />
+                                Quem participa
                               </Button>
                             )}
                           </div>
@@ -815,7 +1238,7 @@ export default function GeekDay() {
 
       {/* Conteúdo da aba Histórico */}
       {activeTab === 'historico' && (
-        <Card className="flex-1 min-h-0 flex flex-col">
+        <Card className="card-entra flex-1 min-h-0 flex flex-col">
           <CardHeader className="shrink-0">
             <CardTitle>Histórico de Sorteios</CardTitle>
           </CardHeader>
@@ -825,45 +1248,62 @@ export default function GeekDay() {
                 <p>Nenhum sorteio realizado ainda.</p>
               </div>
             ) : (
-              <div className="space-y-4">
-                {historico.map((draw) => (
-                  <Card key={draw.id}>
-                    <CardContent className="flex items-center justify-between p-4">
-                      <div className="flex items-center gap-4">
-                        <Avatar className="h-[40px] w-[40px]">
-                          {draw.usuario_profile_picture ? (
-                            <AvatarImage src={draw.usuario_profile_picture} alt={draw.usuario_name} />
-                          ) : null}
-                          <AvatarFallback className="bg-[var(--color-muted)] text-[var(--color-muted-foreground)]">
-                            {draw.usuario_name?.charAt(0) || 'U'}
-                          </AvatarFallback>
-                        </Avatar>
-                        <div>
-                          <p className="font-medium">{draw.usuario_name}</p>
-                          <div className="flex items-center gap-2 mt-1">
-                            <p className="text-sm text-[var(--color-muted-foreground)]">
-                              {formatDate(draw.data_sorteio)}
-                            </p>
-                            {draw.data_apresentacao && (
-                              <Badge variant="outline" className="text-xs">
-                                Apresentação: {formatDate(draw.data_apresentacao)}
-                              </Badge>
-                            )}
-                            {draw.marcado_manual && (
-                              <Badge variant="secondary" className="text-xs">
-                                Manual
-                              </Badge>
-                            )}
-                            {draw.sorteado_por_name && (
-                              <span className="text-xs text-[var(--color-muted-foreground)]">
-                                por {draw.sorteado_por_name}
-                              </span>
-                            )}
-                          </div>
-                        </div>
+              // Linha, e nao um Card dentro de outro Card. O aninhamento
+              // duplicava borda e sombra em volta de cada item, o que pesa a
+              // lista inteira; o padrao das demais listas do projeto (demandas,
+              // solicitacoes, usuarios sem card) e a linha com borda fina.
+              <div className="space-y-[8px]">
+                {historico.map((draw, iEntrada) => (
+                  <div
+                    key={draw.id}
+                    className="card-entra flex items-center justify-between gap-[12px] p-[12px] rounded-[8px] border border-[var(--color-border)] hover:bg-[var(--color-accent)] transition-colors min-w-0"
+                    style={{ animationDelay: `${60 + Math.min(iEntrada, 6) * 45}ms` }}
+                  >
+                    <div className="flex items-center gap-[12px] min-w-0">
+                      <Avatar className="h-[40px] w-[40px] shrink-0">
+                        {draw.usuario_profile_picture ? (
+                          <AvatarImage src={draw.usuario_profile_picture} alt={draw.usuario_name} />
+                        ) : null}
+                        <AvatarFallback className="bg-[var(--color-muted)] text-[var(--color-muted-foreground)]">
+                          {draw.usuario_name?.charAt(0) || 'U'}
+                        </AvatarFallback>
+                      </Avatar>
+                      <div className="min-w-0">
+                        <p className="font-medium text-[var(--color-foreground)] truncate">
+                          {draw.usuario_name}
+                        </p>
+                        {/* Uma linha so de apoio, com o que responde "quando e
+                            de onde": o resto vai para a direita, onde o olho
+                            varre a coluna inteira de uma vez. */}
+                        <p className="text-xs text-[var(--color-muted-foreground)] truncate">
+                          {formatDate(draw.data_sorteio)}
+                          {draw.grupo_nome && ` · ${draw.grupo_nome}`}
+                          {draw.sorteado_por_name && ` · por ${draw.sorteado_por_name}`}
+                        </p>
                       </div>
-                    </CardContent>
-                  </Card>
+                    </div>
+
+                    {/* Alinhado a DIREITA e em coluna: a data de apresentacao e
+                        a informacao que se procura varrendo a lista, e ela so
+                        existe em parte dos sorteios — deixa-la no meio do texto
+                        fazia o olho cacar item a item. */}
+                    <div className="flex flex-col items-end gap-[4px] shrink-0">
+                      {draw.data_apresentacao ? (
+                        <Badge variant="outline" className="text-xs whitespace-nowrap">
+                          Apresenta em {formatDate(draw.data_apresentacao)}
+                        </Badge>
+                      ) : (
+                        <span className="text-xs text-[var(--color-muted-foreground)]">
+                          Sem data definida
+                        </span>
+                      )}
+                      {draw.marcado_manual && (
+                        <span className="text-[10px] uppercase tracking-wide text-[var(--color-muted-foreground)]">
+                          marcado a mao
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 ))}
               </div>
             )}
@@ -908,7 +1348,7 @@ export default function GeekDay() {
               {winner && getUserDisplayName(winner)}
             </h3>
             <p className="text-sm text-[var(--color-muted-foreground)] text-center">
-              {winner && getRoleDisplayName(winner.role || 'desenvolvedor')}
+              {winner && rotuloCargo(winner)}
             </p>
           </div>
           <div className="space-y-2">
@@ -950,7 +1390,8 @@ export default function GeekDay() {
           <DialogHeader>
             <DialogTitle>Resetar Sorteios</DialogTitle>
             <DialogDescription>
-              Tem certeza que deseja resetar todos os sorteios? Isso permitirá que todos os usuários sejam sorteados novamente.
+              Abre um novo ciclo: todos os participantes voltam a poder ser sorteados.
+              O histórico é preservado.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -978,6 +1419,17 @@ export default function GeekDay() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+
+      {/* Quem entra na roleta — só para quem tem manage_geekday */}
+      {isGestor && (
+        <QuemParticipaDialog
+          open={showParticipantesDialog}
+          onOpenChange={setShowParticipantesDialog}
+          // A mudança vale na hora: o roster (e portanto a roleta) é remontado
+          // a cada alteração, sem o gestor precisar fechar o diálogo.
+          onChanged={() => void loadData(false)}
+        />
+      )}
+    </TelaComCarregamento>
   );
 }

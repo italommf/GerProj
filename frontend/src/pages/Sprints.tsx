@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
+import { lerRetorno } from '@/lib/voltar';
 import { SprintPeriodHelpNote } from '@/components/SprintPeriodHelpNote';
 import { useAuth } from '@/context/AuthContext';
+import { hasPermission } from '@/lib/permissions';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -38,17 +40,22 @@ import {
   ChevronUp,
   CheckCircle2,
   AlertCircle,
-  XCircle,
+  ArrowLeft,
 } from 'lucide-react';
 import { calcularDiasTotais, calcularDiasUteis } from '@/lib/dateUtils';
+import { projetoNaSprint } from '@/lib/projetoSprint';
 import {
   fechamentoIsoToDatetimeLocal,
   datetimeLocalToFechamentoIso,
   isSprintPastFechamento,
   sprintFimDiaParaCalendario,
   sprintInicioDiaParaCalendario,
+  getSprintsEmAndamentoJanela,
+  getSprintEmAndamentoPrincipal,
+  isSprintEmAndamentoJanela,
 } from '@/lib/sprintFechamento';
 import { ROUTES } from '@/routes';
+import { TelaComCarregamento } from '@/components/TelaComCarregamento';
 
 type SortField = 'nome' | 'created_at' | 'supervisor_name' | 'projects_count';
 type SortDirection = 'asc' | 'desc';
@@ -56,6 +63,8 @@ type SortDirection = 'asc' | 'desc';
 export default function Sprints() {
   const { user } = useAuth();
   const navigate = useNavigate();
+  // Veio da Sprint pelo botão Gerenciar Sprints: tem para onde voltar.
+  const retorno = lerRetorno(useLocation().state);
   const [sprints, setSprints] = useState<Sprint[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
@@ -89,9 +98,19 @@ export default function Sprints() {
   const [finalizarLoading, setFinalizarLoading] = useState(false);
   const [finalizarError, setFinalizarError] = useState('');
 
-  const canCreate = user?.role === 'supervisor' || user?.role === 'admin';
-  const canDeleteFinished = user?.role === 'admin';
-  const canFinalizar = user?.role === 'supervisor' || user?.role === 'admin';
+  const canCreate = hasPermission(user, 'manage_sprints');
+  const canDeleteFinished = hasPermission(user, 'manage_closed_sprints');
+  const canFinalizar = hasPermission(user, 'finalize_sprints');
+
+  const activeSprintPrincipal = useMemo(
+    () => getSprintEmAndamentoPrincipal(sprints),
+    [sprints],
+  );
+
+  const sprintsEmAndamentoJanela = useMemo(
+    () => getSprintsEmAndamentoJanela(sprints),
+    [sprints],
+  );
 
   useEffect(() => {
     loadData();
@@ -105,12 +124,16 @@ export default function Sprints() {
           console.error('Erro ao carregar sprints:', err);
           return [];
         }),
-        projectService.getAll().catch((err) => {
+        projectService.getAllComArquivados().catch((err) => {
           console.error('Erro ao carregar projetos:', err);
           return [];
         }),
       ]);
-      setSprints(Array.isArray(sprintsData) ? sprintsData : []);
+      // `.filter(!is_system)` é a SEGUNDA camada: o backend já corta a sprint
+      // sistêmica do `GET /sprints/`. Cortar aqui também mantém esta tela certa
+      // se alguém abrir a listagem por outro caminho — e é um filtro só que
+      // limpa a lista, o `categorizeSprints` e o aviso de "múltiplas ativas".
+      setSprints((Array.isArray(sprintsData) ? sprintsData : []).filter((s) => !s.is_system));
       setProjects(Array.isArray(projectsData) ? projectsData : []);
     } catch (error) {
       console.error('Erro ao carregar dados:', error);
@@ -125,17 +148,18 @@ export default function Sprints() {
 
   const getProjectsForSprint = (sprintId: string) => {
     return projects.filter((p) => {
-      const projectSprintId = String(p.sprint || '');
-      const targetSprintId = String(sprintId || '');
       const normalizedName = normalizeProjectName(p.nome || '');
       const isSupportProject = normalizedName === 'suporte' || normalizedName.includes('suporte');
-      return projectSprintId === targetSprintId && !isSupportProject;
+      return projetoNaSprint(p, sprintId) && !isSupportProject;
     });
   };
 
   // Categorizar sprints (início e fim respeitam data e hora)
   const categorizeSprints = (sprintsToCategorize: Sprint[]) => {
     const nowMs = Date.now();
+    const activeIds = new Set(
+      getSprintsEmAndamentoJanela(sprintsToCategorize).map((s) => String(s.id)),
+    );
 
     const emAndamento: Sprint[] = [];
     const planejadas: Sprint[] = [];
@@ -144,12 +168,14 @@ export default function Sprints() {
     sprintsToCategorize.forEach((sprint) => {
       const startMs = new Date(sprint.data_inicio).getTime();
 
-      if (sprint.finalizada) {
+      if (sprint.finalizada || isSprintPastFechamento(sprint)) {
         finalizadas.push(sprint);
+      } else if (activeIds.has(String(sprint.id))) {
+        emAndamento.push(sprint);
       } else if (nowMs < startMs) {
         planejadas.push(sprint);
       } else {
-        emAndamento.push(sprint);
+        finalizadas.push(sprint);
       }
     });
 
@@ -238,8 +264,45 @@ export default function Sprints() {
       data_inicio: '',
       fechamento_em: '',
     });
-    setSprintFormError(''); // Limpar erro ao abrir o modal
+    setSprintFormError('');
     setSprintDialogOpen(true);
+  };
+
+  const parseSprintApiError = (err: unknown): string => {
+    const errorData = (err as { response?: { data?: unknown } })?.response?.data;
+    if (!errorData) return 'Erro ao salvar sprint';
+    if (typeof errorData === 'string') return errorData;
+    if (typeof errorData === 'object' && errorData !== null) {
+      const record = errorData as Record<string, unknown>;
+      if (typeof record.detail === 'string') return record.detail;
+      if (typeof record.message === 'string') return record.message;
+      if (Array.isArray(record.non_field_errors) && record.non_field_errors[0]) {
+        return String(record.non_field_errors[0]);
+      }
+      const firstError = Object.values(record)[0];
+      if (Array.isArray(firstError) && firstError[0]) return String(firstError[0]);
+      if (typeof firstError === 'string') return firstError;
+    }
+    return 'Erro ao salvar sprint';
+  };
+
+  const wouldOverlapActiveSprintWindow = (
+    inicioIso: string,
+    fechamentoIso: string,
+    excludeId?: string,
+  ): boolean => {
+    const probe = {
+      id: excludeId ?? 'new',
+      nome: '',
+      data_inicio: inicioIso,
+      fechamento_em: fechamentoIso,
+      duracao_dias: 1,
+      supervisor: '',
+      finalizada: false,
+    } satisfies Sprint;
+    if (!isSprintEmAndamentoJanela(probe)) return false;
+    const other = sprintsEmAndamentoJanela.find((s) => String(s.id) !== String(excludeId ?? ''));
+    return Boolean(other);
   };
 
   const openEditSprintDialog = (e: React.MouseEvent, sprint: Sprint) => {
@@ -270,6 +333,25 @@ export default function Sprints() {
 
       if (!inicioIso || !fechamentoIso) {
         setSprintFormError('Preencha a data e hora de início e a data e hora de fechamento.');
+        setSprintFormLoading(false);
+        return;
+      }
+
+      if (
+        wouldOverlapActiveSprintWindow(
+          inicioIso,
+          fechamentoIso,
+          editingSprint ? String(editingSprint.id) : undefined,
+        )
+      ) {
+        const other = sprintsEmAndamentoJanela.find(
+          (s) => !editingSprint || String(s.id) !== String(editingSprint.id),
+        );
+        setSprintFormError(
+          other
+            ? `Já existe uma sprint em andamento («${other.nome}»). Finalize-a antes de abrir outra na mesma janela.`
+            : 'Já existe uma sprint em andamento. Finalize-a antes de abrir outra na mesma janela.',
+        );
         setSprintFormLoading(false);
         return;
       }
@@ -308,23 +390,7 @@ export default function Sprints() {
         );
         return;
       }
-      const errorData = err.response?.data;
-      let errorMessage = 'Erro ao salvar sprint';
-      if (errorData) {
-        if (typeof errorData === 'string') {
-          errorMessage = errorData;
-        } else if (errorData.message) {
-          errorMessage = errorData.message;
-        } else if (errorData.detail) {
-          errorMessage = errorData.detail;
-        } else {
-          const firstError = Object.values(errorData)[0];
-          if (Array.isArray(firstError)) {
-            errorMessage = firstError[0] as string;
-          }
-        }
-      }
-      setSprintFormError(errorMessage);
+      setSprintFormError(parseSprintApiError(err));
     } finally {
       setSprintFormLoading(false);
     }
@@ -352,9 +418,10 @@ export default function Sprints() {
     }
   };
 
-  const handleFinalizarSprint = (e: React.MouseEvent, sprint: Sprint) => {
-    e.stopPropagation();
-    setSprintToFinalizar(sprint);
+  const openFinalizarFromEditDialog = () => {
+    if (!editingSprint) return;
+    setSprintDialogOpen(false);
+    setSprintToFinalizar(editingSprint);
     setFinalizarError('');
     setFinalizarDialogOpen(true);
   };
@@ -452,14 +519,6 @@ export default function Sprints() {
     });
   };
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-[256px]">
-        <Loader2 className="h-[32px] w-[32px] animate-spin text-[var(--color-primary)]" />
-      </div>
-    );
-  }
-
   // View: Sprint selecionada movida para SprintDetails.tsx
   // Esta página agora apenas lista sprints
   // O código da sprint aberta foi movido para SprintDetails.tsx
@@ -468,19 +527,55 @@ export default function Sprints() {
   const filteredSprints = getFilteredAndSortedSprints();
 
   return (
-    <div className="space-y-[24px]">
-      {/* Actions */}
-      <div className="flex items-center justify-between gap-[16px]">
-        <p className="text-[var(--color-muted-foreground)]">
-          Gerencie as sprints e seus prazos
-        </p>
-        {canCreate && (
-          <Button onClick={openCreateSprintDialog}>
-            <Plus className="mr-[8px] h-[16px] w-[16px]" />
-            Nova Sprint
-          </Button>
-        )}
+    <TelaComCarregamento carregando={loading} mensagem="Carregando sprints…" className="space-y-[24px]">
+      {/* Cabeçalho */}
+      <div className="flex flex-col gap-[16px] sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          {retorno && (
+            <Button variant="ghost" size="sm" className="-ml-3 mb-2 gap-1.5 text-[var(--color-muted-foreground)]"
+              onClick={() => navigate(retorno.voltarPara)}>
+              <ArrowLeft className="h-4 w-4" /> Voltar para {retorno.voltarRotulo}
+            </Button>
+          )}
+          <h1 className="text-2xl font-bold text-[var(--color-foreground)]">Gerenciar Sprints</h1>
+          <p className="text-[var(--color-muted-foreground)] mt-[4px]">
+            Todas as sprints, prazos e histórico. Apenas uma sprint pode estar em andamento por vez.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-[8px]">
+          {activeSprintPrincipal && (
+            <Button
+              variant="default"
+              onClick={() => navigate(ROUTES.sprintPorId(String(activeSprintPrincipal.id)))}
+            >
+              <Zap className="mr-[8px] h-[16px] w-[16px]" />
+              Sprint em andamento
+            </Button>
+          )}
+          {canCreate && (
+            <Button variant="outline" onClick={openCreateSprintDialog}>
+              <Plus className="mr-[8px] h-[16px] w-[16px]" />
+              Nova Sprint
+            </Button>
+          )}
+        </div>
       </div>
+
+      {/* O atalho do Monitoramento de Feedbacks NÃO fica mais aqui, na LISTAGEM
+          de sprints. Ele agora é a primeira coluna DENTRO da página da sprint
+          (SprintDetails), no mesmo formato de um projeto comum — que é onde se
+          está quando se procura o quadro de trabalho. Como não é atrelado a
+          nenhuma sprint, reaparece sozinho na sprint seguinte. */}
+
+      {sprintsEmAndamentoJanela.length > 1 && (
+        <div className="flex items-start gap-[12px] rounded-[8px] border border-amber-500/40 bg-amber-500/10 p-[16px] text-sm text-[var(--color-foreground)]">
+          <AlertCircle className="mt-[2px] h-[18px] w-[18px] shrink-0 text-amber-600" />
+          <p>
+            Há {sprintsEmAndamentoJanela.length} sprints na janela ativa (dados legados).
+            Use apenas uma em andamento — finalize as demais ou ajuste as datas.
+          </p>
+        </div>
+      )}
 
       {/* Search and Filters */}
       <div className="space-y-[16px]">
@@ -633,19 +728,8 @@ export default function Sprints() {
                               </div>
                             </div>
                           </div>
-                          {((canCreate && !isSprintFinished(sprint)) || canFinalizar || (canDeleteFinished && isSprintFinished(sprint))) && (
+                          {((canCreate && !isSprintFinished(sprint)) || (canDeleteFinished && isSprintFinished(sprint))) && (
                             <div className="flex gap-[8px] opacity-0 group-hover:opacity-100 transition-opacity">
-                              {canFinalizar && !sprint.finalizada && (
-                                <Button
-                                  variant="ghost"
-                                  size="icon"
-                                  onClick={(e) => handleFinalizarSprint(e, sprint)}
-                                  className="h-[32px] w-[32px]"
-                                  title="Finalizar sprint"
-                                >
-                                  <CheckCircle2 className="h-[16px] w-[16px] text-green-600" />
-                                </Button>
-                              )}
                               {canCreate && !isSprintFinished(sprint) && (
                                 <Button
                                   variant="ghost"
@@ -670,7 +754,7 @@ export default function Sprints() {
                       </CardHeader>
                       <CardContent className="p-[24px] pt-0">
                         {/* Subcards de Estatísticas */}
-                        <div className="grid grid-cols-2 md:grid-cols-5 lg:grid-cols-6 gap-[16px]">
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-[16px]">
                           <div className="bg-[var(--color-muted)]/30 rounded-[8px] border border-[var(--color-border)] p-[16px]">
                             <div className="flex items-center gap-[8px] mb-[8px]">
                               <FolderKanban className="h-[16px] w-[16px] text-[var(--color-muted-foreground)]" />
@@ -705,24 +789,6 @@ export default function Sprints() {
                             </div>
                             <p className="text-2xl font-bold text-blue-600">
                               {stats.emAndamento}
-                            </p>
-                          </div>
-                          <div className="bg-[var(--color-muted)]/30 rounded-[8px] border border-[var(--color-border)] p-[16px]">
-                            <div className="flex items-center gap-[8px] mb-[8px]">
-                              <XCircle className="h-[16px] w-[16px] text-red-600" />
-                              <span className="text-xs text-[var(--color-muted-foreground)]">Entregues atrasados</span>
-                            </div>
-                            <p className="text-2xl font-bold text-red-600">
-                              {sprint.cards_entregues_atrasados ?? 0}
-                            </p>
-                          </div>
-                          <div className="bg-[var(--color-muted)]/30 rounded-[8px] border border-[var(--color-border)] p-[16px]">
-                            <div className="flex items-center gap-[8px] mb-[8px]">
-                              <AlertCircle className="h-[16px] w-[16px] text-amber-600" />
-                              <span className="text-xs text-[var(--color-muted-foreground)]">Abertos atrasados</span>
-                            </div>
-                            <p className="text-2xl font-bold text-amber-600">
-                              {sprint.cards_abertos_atrasados ?? 0}
                             </p>
                           </div>
                         </div>
@@ -787,19 +853,8 @@ export default function Sprints() {
                                 </div>
                               </div>
                             </div>
-                            {((canCreate && !isSprintFinished(sprint)) || canFinalizar || (canDeleteFinished && isSprintFinished(sprint))) && (
+                            {((canCreate && !isSprintFinished(sprint)) || (canDeleteFinished && isSprintFinished(sprint))) && (
                               <div className="flex gap-[8px] opacity-0 group-hover:opacity-100 transition-opacity">
-                                {canFinalizar && !sprint.finalizada && (
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={(e) => handleFinalizarSprint(e, sprint)}
-                                    className="h-[32px] w-[32px]"
-                                    title="Finalizar sprint"
-                                  >
-                                    <CheckCircle2 className="h-[16px] w-[16px] text-green-600" />
-                                  </Button>
-                                )}
                                 {canCreate && !isSprintFinished(sprint) && (
                                   <Button
                                     variant="ghost"
@@ -940,19 +995,8 @@ export default function Sprints() {
                                   </div>
                                 </div>
                               </div>
-                              {((canCreate && !isSprintFinished(sprint)) || canFinalizar || (canDeleteFinished && isSprintFinished(sprint))) && (
+                              {((canCreate && !isSprintFinished(sprint)) || (canDeleteFinished && isSprintFinished(sprint))) && (
                                 <div className="flex gap-[8px] opacity-0 group-hover:opacity-100 transition-opacity">
-                                  {canFinalizar && !sprint.finalizada && (
-                                    <Button
-                                      variant="ghost"
-                                      size="icon"
-                                      onClick={(e) => handleFinalizarSprint(e, sprint)}
-                                      className="h-[32px] w-[32px]"
-                                      title="Finalizar sprint"
-                                    >
-                                      <CheckCircle2 className="h-[16px] w-[16px] text-green-600" />
-                                    </Button>
-                                  )}
                                   {canCreate && !isSprintFinished(sprint) && (
                                     <Button
                                       variant="ghost"
@@ -1092,22 +1136,35 @@ export default function Sprints() {
               </div>
             )}
 
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setSprintDialogOpen(false)}>
-                Cancelar
-              </Button>
-              <Button type="submit" disabled={sprintFormLoading}>
-                {sprintFormLoading ? (
-                  <>
-                    <Loader2 className="mr-[8px] h-[16px] w-[16px] animate-spin" />
-                    Salvando...
-                  </>
-                ) : editingSprint ? (
-                  'Salvar Alterações'
-                ) : (
-                  'Criar Sprint'
-                )}
-              </Button>
+            <DialogFooter className="flex-col gap-[12px] sm:flex-row sm:items-center sm:justify-between">
+              {editingSprint && canFinalizar && !editingSprint.finalizada && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={openFinalizarFromEditDialog}
+                  className="w-full sm:w-auto border-green-200 text-green-700 hover:bg-green-50"
+                >
+                  <CheckCircle2 className="mr-[8px] h-[16px] w-[16px]" />
+                  Finalizar sprint
+                </Button>
+              )}
+              <div className="flex w-full gap-[8px] sm:w-auto sm:justify-end">
+                <Button type="button" variant="outline" onClick={() => setSprintDialogOpen(false)}>
+                  Cancelar
+                </Button>
+                <Button type="submit" disabled={sprintFormLoading}>
+                  {sprintFormLoading ? (
+                    <>
+                      <Loader2 className="mr-[8px] h-[16px] w-[16px] animate-spin" />
+                      Salvando...
+                    </>
+                  ) : editingSprint ? (
+                    'Salvar Alterações'
+                  ) : (
+                    'Criar Sprint'
+                  )}
+                </Button>
+              </div>
             </DialogFooter>
           </form>
         </DialogContent>
@@ -1212,7 +1269,7 @@ export default function Sprints() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+    </TelaComCarregamento>
   );
 }
 

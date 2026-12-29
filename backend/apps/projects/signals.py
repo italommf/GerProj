@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db.models.signals import pre_save, post_save, post_delete
 from django.dispatch import receiver
 from django.contrib.auth import get_user_model
@@ -6,22 +7,154 @@ from django.utils import timezone
 
 from .models import (
     Card,
+    CardArea,
+    CardType,
+    Priority,
     Sprint,
     Project,
     CardLog,
     CardLogEventType,
     Notification,
     NotificationType,
-    CardTodo,
     CardStatus,
+    CardPin,
+    ScoreCriterion,
+    CardScore,
+    SprintCompartilhamento,
+    ProjectCompartilhamento,
+    CardCompartilhamento,
 )
 from .notification_utils import send_notification, send_notification_to_multiple_users
+from apps.accounts.models import UserSetor
+# `Role` deixou de ser importado aqui: a comparação com role='admin' era parte
+# da consulta feita à mão que agora vive em `usuarios_com_perm_qs`.
+from apps.accounts.permissions import usuarios_com_perm_qs
 
 User = get_user_model()
 
 # Thread-local storage para passar o usuário da requisição para o signal
 import threading
 _thread_locals = threading.local()
+
+
+def usuarios_com_permissao(codename, alcancando=None):
+    """Destinatários de notificação: usuários ativos que têm `accounts.<codename>`,
+    opcionalmente recortados pelo setor.
+
+    Quem resolve o "quem tem a permissão" é `usuarios_com_perm_qs`
+    (apps/accounts/permissions.py) — a autorização mora no app de contas, e é lá
+    que o resolvedor precisa acompanhar os backends de `has_perm`. Esta função
+    ficou sendo só a camada de NOTIFICAÇÃO: permissão vinda de lá, recorte de
+    setor aplicado aqui.
+
+    Antes da delegação, a consulta era escrita à mão neste arquivo e reproduzia
+    apenas dois dos três caminhos de concessão — faltava o CARGO. Como
+    `Cargo.permissoes_padrao` virou fonte de autoridade
+    (`CargoPermissionBackend`), quem tinha a permissão só pelo cargo passava no
+    `has_perm` e mesmo assim NÃO era notificado. Falha silenciosa por
+    definição: ninguém reclama de um aviso que não sabia que existia.
+
+    `alcancando` (opcional, uma Sprint/Project/Card): recorta o resultado para
+    quem o SETOR alcança esse objeto. Permissão e setor respondem perguntas
+    diferentes — a permissão diz o que a pessoa pode fazer, o setor diz sobre
+    QUE conteúdo. Sem o segundo recorte, a notificação leva o nome de um card
+    do setor A para todo portador da permissão na empresa, justamente a
+    informação que `scope_cards` esconde dele em `/api/cards/`.
+    """
+    qs = usuarios_com_perm_qs(codename)
+    if alcancando is None:
+        return qs
+    return usuarios_que_alcancam(qs, alcancando)  # fail-open enquanto flag OFF
+
+
+def _setores_que_alcancam(obj):
+    """Ids dos setores que enxergam `obj`: o setor dono mais os que receberam o
+    empréstimo, seguindo a MESMA cascata de `apps.accounts.scoping` — emprestar
+    a sprint empresta os projetos e os cards de dentro dela.
+
+    É a pergunta INVERTIDA da que o `scoping.py` responde. Lá se pergunta
+    "quais itens o setor S alcança?" e a resposta vira filtro de queryset; aqui
+    se pergunta "quais setores alcançam este item?", porque destinatário de
+    notificação não sai de queryset nenhum — ele é escolhido a partir do
+    objeto, e é exatamente por isso que a notificação atravessa a segmentação
+    sem passar por nenhum `scope_*`. Não existe helper nessa direção em
+    `scoping.py` e esta fase não deve criar um, então a expressão fica aqui.
+
+    Devolve `None` quando não há setor dono resolvível ou quando o tipo do
+    objeto não é previsto — o sinal de "não sei recortar", que quem chama trata
+    como fail-open.
+    """
+    setor_dono = getattr(obj, 'setor_id', None)
+    if setor_dono is None:
+        return None
+
+    def setores_de(modelo, **filtro):
+        return set(modelo.objects.filter(**filtro).values_list('setor_id', flat=True))
+
+    alcancam = {setor_dono}
+    if isinstance(obj, Sprint):
+        alcancam |= setores_de(SprintCompartilhamento, sprint_id=obj.pk)
+    elif isinstance(obj, Project):
+        alcancam |= setores_de(ProjectCompartilhamento, project_id=obj.pk)
+        if obj.sprint_id:
+            alcancam |= setores_de(SprintCompartilhamento, sprint_id=obj.sprint_id)
+    elif isinstance(obj, Card):
+        alcancam |= setores_de(CardCompartilhamento, card_id=obj.pk)
+        if obj.projeto_id:
+            alcancam |= setores_de(ProjectCompartilhamento, project_id=obj.projeto_id)
+        if obj.sprint_id:
+            alcancam |= setores_de(SprintCompartilhamento, sprint_id=obj.sprint_id)
+    else:
+        return None
+    return alcancam
+
+
+def usuarios_que_alcancam(qs, obj, sempre_ids=()):
+    """Recorta um queryset de usuários para quem o SETOR alcança `obj`.
+
+    Notificação é o único caminho que ENTREGA o nome de uma sprint/card na tela
+    de alguém sem passar por queryset escopado: quando o usuário abre
+    `/api/notifications/`, a `Notification` já foi gravada com a mensagem
+    dentro, e ali o filtro é só `usuario=self.request.user`. Por isso o recorte
+    tem de acontecer aqui, na escolha do destinatário.
+
+    Continuam recebendo sempre: quem tem `accounts.view_cross_setor` (ou é
+    superusuário/Admin — os mesmos três caminhos que `usuarios_com_permissao`
+    reproduz), porque essa permissão existe justamente para atravessar a
+    segmentação; e os ids de `sempre_ids`, gente ligada ao objeto por vínculo
+    explícito, que não pode ser calada por um detalhe de cadastro de setor.
+
+    FAIL-OPEN deliberado em três situações: flag `SETOR_SCOPING_ENABLED`
+    desligada, objeto sem setor resolvível e qualquer erro inesperado no
+    recorte. Notificação que não chega é bug silencioso — ninguém abre chamado
+    por não ter recebido um aviso que não sabia que existia —, então o lado
+    seguro do erro aqui é notificar demais, nunca de menos.
+    """
+    if not getattr(settings, 'SETOR_SCOPING_ENABLED', False):
+        return qs  # fail-open enquanto flag OFF
+    try:
+        setores = _setores_que_alcancam(obj)
+        if not setores:
+            return qs  # fail-open: sem setor conhecido não há como recortar
+        # Ids resolvidos antes de filtrar, como no resto do escopo: as tabelas
+        # de vínculo têm ordem de centenas de linhas e o filtro em `User` fica
+        # com um único predicado indexável, sem join extra nem `distinct()`.
+        permitidos = set(
+            UserSetor.objects.filter(setor_id__in=setores)
+            .values_list('user_id', flat=True)
+        )
+        permitidos |= set(
+            usuarios_com_permissao('view_cross_setor').values_list('id', flat=True)
+        )
+        permitidos |= {uid for uid in sempre_ids if uid}
+        return qs.filter(pk__in=permitidos)
+    except Exception:
+        # Erro no recorte não pode virar silêncio: cai para a lista inteira e
+        # deixa rastro, porque notificação faltando não gera reclamação.
+        import logging
+        logging.getLogger(__name__).exception(
+            'Falha ao recortar destinatarios por setor; notificando sem recorte')
+        return qs
 
 
 def format_user_name(user):
@@ -42,7 +175,9 @@ def card_pre_save(sender, instance, **kwargs):
     """Salvar dados anteriores antes de salvar para detectar mudanças"""
     if instance.pk:
         try:
-            old_instance = Card.objects.get(pk=instance.pk)
+            old_instance = Card.objects.select_related('projeto', 'responsavel').get(pk=instance.pk)
+            from .log_mudancas import foto as foto_do_card
+            instance._foto_log = foto_do_card(old_instance)
             instance._previous_status = old_instance.status
             instance._previous_data = {
                 'nome': old_instance.nome,
@@ -62,9 +197,11 @@ def card_pre_save(sender, instance, **kwargs):
         except Card.DoesNotExist:
             instance._previous_status = None
             instance._previous_data = None
+            instance._foto_log = None
     else:
         instance._previous_status = None
         instance._previous_data = None
+        instance._foto_log = None
 
     # Última vez que o card passou a finalizado (não confundir com updated_at).
     if instance.status == CardStatus.FINALIZADO:
@@ -72,6 +209,19 @@ def card_pre_save(sender, instance, **kwargs):
             instance.finalizado_em = timezone.now()
     elif instance._previous_status == CardStatus.FINALIZADO:
         instance.finalizado_em = None
+
+    from .business_time import apply_development_time_metrics
+
+    previous_data = getattr(instance, '_previous_data', None) or {}
+    status_changed = instance._previous_status != instance.status
+    data_inicio_changed = previous_data.get('data_inicio') != instance.data_inicio
+    needs_metrics_update = (
+        status_changed
+        or data_inicio_changed
+        or not instance.pk
+    )
+    if needs_metrics_update:
+        apply_development_time_metrics(instance)
 
 
 @receiver(pre_save, sender=User)
@@ -85,6 +235,18 @@ def user_pre_save(sender, instance, **kwargs):
             instance._previous_role = None
     else:
         instance._previous_role = None
+
+
+@receiver(post_save, sender=Card)
+def card_registra_log_de_mudancas(sender, instance, created, raw=False, update_fields=None, **kwargs):
+    """Log de mudanças do card (RF3). Fora do try/except de propósito: roda dentro
+    do `Card.save()` atômico, então uma falha aqui desfaz a própria mudança —
+    mudança e linha de log são gravadas juntas ou nenhuma é."""
+    if raw:
+        return
+    from .log_mudancas import registrar_mudancas
+    registrar_mudancas(instance, getattr(instance, '_foto_log', None), created,
+                       update_fields=update_fields)
 
 
 @receiver(post_save, sender=Card)
@@ -103,43 +265,16 @@ def card_created_or_updated(sender, instance, created, **kwargs):
             usuario = instance._request_user
         elif hasattr(_thread_locals, 'user'):
             usuario = _thread_locals.user
+
+        if getattr(instance, '_from_sprint_replication', False):
+            return
         
         # Mapeamento de valores para labels
-        prioridade_labels = {
-            'baixa': 'Baixa',
-            'media': 'Média',
-            'alta': 'Alta',
-            'absoluta': 'Absoluta',
-        }
+        prioridade_labels = dict(Priority.choices)
         
-        area_labels = {
-            'rpa': 'RPA',
-            'frontend': 'Frontend',
-            'backend': 'Backend',
-            'script': 'Script',
-            'sistema': 'Sistema',
-            'automacao': 'Automação',
-        }
+        area_labels = dict(CardArea.choices)
         
-        tipo_labels = {
-            'nova_robotizacao': 'Nova Robotização',
-            'nova_automacao': 'Nova Automação',
-            'feature': 'Feature',
-            'bug': 'Bug',
-            'refact_completo': 'Refact Completo',
-            'refact_pontual': 'Refact Pontual',
-            'otimizacao_processo': 'Otimização de Processo',
-            'melhoria_fluxo': 'Melhoria de Fluxo',
-            'novo_script': 'Novo Script',
-            'ferramenta': 'Ferramenta',
-            'qualidade': 'Qualidade',
-            'teste_software': 'Teste de Software',
-            'raspagem_dados': 'Raspagem de Dados',
-            'novo_painel': 'Novo Painel',
-            'ia': 'IA',
-            'auditoria': 'Auditoria',
-            'manutencao': 'Manutenção',
-        }
+        tipo_labels = dict(CardType.choices)
         
         status_labels = {
             'a_desenvolver': 'A Desenvolver',
@@ -166,7 +301,7 @@ def card_created_or_updated(sender, instance, created, **kwargs):
         if instance.data_inicio:
             descricao_parts.append(f'• Data de Início: {instance.data_inicio.strftime("%d/%m/%Y %H:%M")}')
         if instance.data_fim:
-            descricao_parts.append(f'• Data de Fim: {instance.data_fim.strftime("%d/%m/%Y %H:%M")}')
+            descricao_parts.append(f'• Prazo de Entrega: {instance.data_fim.strftime("%d/%m/%Y %H:%M")}')
         if instance.script_url:
             descricao_parts.append(f'• Script URL: {instance.script_url}')
         
@@ -228,12 +363,11 @@ def card_created_or_updated(sender, instance, created, **kwargs):
         import logging
         logger = logging.getLogger(__name__)
         logger.info(f'[CardLog] Tentando criar log para card {instance.id} (nome: {instance.nome})')
-        print(f'[CardLog DEBUG] Criando log para card {instance.id} - {instance.nome}')
+
         
         # Verificar se já existe um log (o serializer pode ter criado)
         if CardLog.objects.filter(card=instance, tipo_evento=CardLogEventType.CRIADO).exists():
             logger.info(f'[CardLog] Log já existe para card {instance.id}, pulando criação no signal')
-            print(f'[CardLog DEBUG] Log já existe, pulando')
             return
         
         try:
@@ -244,11 +378,9 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                 usuario=usuario
             )
             logger.info(f'[CardLog] Log criado com sucesso! ID: {log.id}, Card: {instance.id}')
-            print(f'[CardLog DEBUG] Log criado! ID: {log.id}')
         except Exception as e:
             # Log o erro mas não interrompa o processo
             logger.error(f'[CardLog] Erro ao criar CardLog para card {instance.id}: {str(e)}', exc_info=True)
-            print(f'[CardLog DEBUG] Erro: {str(e)}')
             # Tentar criar sem usuário
             try:
                 log = CardLog.objects.create(
@@ -258,10 +390,8 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                     usuario=None
                 )
                 logger.info(f'[CardLog] Log criado sem usuário! ID: {log.id}, Card: {instance.id}')
-                print(f'[CardLog DEBUG] Log criado sem usuário! ID: {log.id}')
             except Exception as e2:
                 logger.error(f'[CardLog] Erro ao criar CardLog sem usuário para card {instance.id}: {str(e2)}', exc_info=True)
-                print(f'[CardLog DEBUG] Erro ao criar sem usuário: {str(e2)}')
         
         # Card criado - notificações
         if instance.responsavel:
@@ -287,13 +417,18 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                 metadata={'card_nome': instance.nome, 'project_nome': instance.projeto.nome}
             )
         
-        # Se for uma demanda (card no projeto "Sugestões"), notificar todos os supervisores
+        # Demanda (card no projeto "Sugestões") aguarda avaliação de quem
+        # transforma sugestão em trabalho planejado — quem gerencia projetos.
+        # `alcancando` limita ao setor da demanda: a mensagem carrega o nome do
+        # card e o de quem o criou, e quem não enxerga a demanda em
+        # `/api/cards/` também não deveria lê-la na caixa de notificações.
         if instance.projeto.nome == 'Sugestões':
-            supervisores = User.objects.filter(role__in=['supervisor', 'admin'], is_active=True)
+            avaliadores = usuarios_com_permissao(
+                'manage_projects', alcancando=instance)  # fail-open enquanto flag OFF
             criador_nome = format_user_name(instance.criado_por) if instance.criado_por else 'Usuário desconhecido'
-            for supervisor in supervisores:
+            for avaliador in avaliadores:
                 send_notification(
-                    user_id=supervisor.id,
+                    user_id=avaliador.id,
                     tipo=NotificationType.CARD_CREATED,
                     titulo='Nova Demanda Criada',
                     mensagem=f'Uma nova demanda "{instance.nome}" foi criada por {criador_nome} e aguarda avaliação.',
@@ -301,6 +436,10 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                     project_id=instance.projeto.id,
                     metadata={'card_nome': instance.nome, 'criador': criador_nome}
                 )
+
+        from .realtime import broadcast_kanban_changed
+        actor = getattr(instance, '_request_user', None)
+        broadcast_kanban_changed(instance, actor_user_id=actor.id if actor else None)
     else:
         # Card atualizado - verificar se o status mudou (card movido)
         old_status = None
@@ -341,6 +480,14 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                         'new_status': instance.status
                     }
                 )
+
+            # Broadcast WebSocket: notifica TODOS os clientes conectados ao
+            # Kanban da sprint atual (só dispara se sprint estiver em andamento).
+            # Import local para evitar ciclo em apps.ready.
+            from .realtime import broadcast_card_moved
+            actor = getattr(instance, '_request_user', None)
+            actor_user_id = actor.id if actor else None
+            broadcast_card_moved(instance, old_status, instance.status, actor_user_id)
         else:
             # Card atualizado (sem mudança de status) - detectar campos alterados
             changes = []
@@ -356,44 +503,15 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                     'tipo': 'Tipo',
                     'responsavel_id': 'Responsável',
                     'data_inicio': 'Data de Início',
-                    'data_fim': 'Data de Fim',
+                    'data_fim': 'Prazo de Entrega',
                 }
                 
                 # Mapeamento de valores para labels
-                prioridade_labels = {
-                    'baixa': 'Baixa',
-                    'media': 'Média',
-                    'alta': 'Alta',
-                    'absoluta': 'Absoluta',
-                }
+                prioridade_labels = dict(Priority.choices)
                 
-                area_labels = {
-                    'rpa': 'RPA',
-                    'frontend': 'Frontend',
-                    'backend': 'Backend',
-                    'script': 'Script',
-                    'sistema': 'Sistema',
-                }
+                area_labels = dict(CardArea.choices)
                 
-                tipo_labels = {
-                    'nova_robotizacao': 'Nova Robotização',
-                    'nova_automacao': 'Nova Automação',
-                    'feature': 'Feature',
-                    'bug': 'Bug',
-                    'refact_completo': 'Refact Completo',
-                    'refact_pontual': 'Refact Pontual',
-                    'otimizacao_processo': 'Otimização de Processo',
-                    'melhoria_fluxo': 'Melhoria de Fluxo',
-                    'novo_script': 'Novo Script',
-                    'ferramenta': 'Ferramenta',
-                    'qualidade': 'Qualidade',
-                    'teste_software': 'Teste de Software',
-                    'raspagem_dados': 'Raspagem de Dados',
-                    'novo_painel': 'Novo Painel',
-                    'ia': 'IA',
-                    'auditoria': 'Auditoria',
-                    'manutencao': 'Manutenção',
-                }
+                tipo_labels = dict(CardType.choices)
                 
                 # Verificar cada campo
                 if old_data.get('nome') != instance.nome:
@@ -432,6 +550,12 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                     
                     new_resp = format_user_name(instance.responsavel) if instance.responsavel else 'Ninguém'
                     changes.append(f'Responsável: {old_resp} → {new_resp}')
+                    from .realtime import broadcast_kanban_changed
+                    actor = getattr(instance, '_request_user', None)
+                    broadcast_kanban_changed(
+                        instance,
+                        actor_user_id=actor.id if actor else None,
+                    )
                 
                 if old_data.get('data_inicio') != instance.data_inicio:
                     old_date = old_data.get('data_inicio').strftime('%d/%m/%Y %H:%M') if old_data.get('data_inicio') else 'Não definida'
@@ -441,7 +565,19 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                 if old_data.get('data_fim') != instance.data_fim:
                     old_date = old_data.get('data_fim').strftime('%d/%m/%Y') if old_data.get('data_fim') else 'Não definida'
                     new_date = instance.data_fim.strftime('%d/%m/%Y') if instance.data_fim else 'Não definida'
-                    changes.append(f'Data de Fim: {old_date} → {new_date}')
+                    changes.append(f'Prazo de Entrega: {old_date} → {new_date}')
+
+                # Card empurrado por um encaixe (RF5): as datas PREVISTAS também andam, e só esta
+                # linha do tempo as mostra para quem abre o card. As previstas não entram na lista
+                # geral porque um pedido de mudança aprovado já escreve a própria linha.
+                if getattr(instance, '_log_acao', None) == 'encaixe' or getattr(instance, '_empurrao_por_atraso', False):
+                    from .log_mudancas import CAMPOS as campos_do_log, foto as foto_do_card
+                    antes = getattr(instance, '_foto_log', None) or {}
+                    depois = foto_do_card(instance)
+                    for campo in ('data_inicio_prevista', 'data_fim_prevista'):
+                        if antes.get(campo) != depois.get(campo):
+                            changes.append(f'{campos_do_log[campo][0]}: '
+                                           f'{antes.get(campo) or "Não definida"} → {depois.get(campo) or "Não definida"}')
                 
                 # Verificar se card_comment mudou (tratando None e string vazia como equivalentes)
                 old_card_comment = str(old_data.get('card_comment')) if old_data.get('card_comment') else ''
@@ -454,14 +590,21 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                 logger.info(f'[Card Signal] Comentário antigo: "{old_card_comment}", Comentário novo: "{new_card_comment}"')
                 
                 if card_comment_changed:
-                    # Notificar supervisores e gerentes sobre mudança no comentário do card
-                    supervisors_and_managers = User.objects.filter(
-                        role__in=['supervisor', 'gerente', 'admin'],
-                        is_active=True
-                    )
-                    
-                    user_ids = [user.id for user in supervisors_and_managers]
-                    
+                    # O comentário do card é recado de andamento para quem
+                    # coordena o trabalho alheio — o mesmo punhado de pessoas
+                    # que antes eram supervisor/gerente/admin. `view_metrics`
+                    # não serve aqui: é o gate das telas consolidadas e quase
+                    # todo mundo tem, o que transformaria isto em spam.
+                    #
+                    # `alcancando` recorta por setor: coordenar trabalho alheio
+                    # é coordenar o trabalho do SEU setor. Sem isso, a mensagem
+                    # ('O comentário do card "<nome>" foi atualizado.') entrega
+                    # o nome de um card do setor A a todo gerente da empresa.
+                    acompanhamento = usuarios_com_permissao(
+                        'manage_others_cards', alcancando=instance)  # fail-open enquanto flag OFF
+
+                    user_ids = [user.id for user in acompanhamento]
+
                     # Também notificar o responsável do card e o gerente do projeto
                     if instance.responsavel:
                         if instance.responsavel.id not in user_ids:
@@ -615,6 +758,10 @@ def card_created_or_updated(sender, instance, created, **kwargs):
             # Criar mensagem com as mudanças
             if changes:
                 mensagem = f'O card "{instance.nome}" foi atualizado:\n' + '\n'.join(f'• {change}' for change in changes)
+                # Encaixe: quem abre o card precisa ver POR QUE a data andou, não só que andou.
+                if (getattr(instance, '_log_acao', None) == 'encaixe' or getattr(instance, '_empurrao_por_atraso', False)) \
+                        and getattr(instance, '_log_motivo', ''):
+                    mensagem += f'\n\nMotivo: {instance._log_motivo}'
             else:
                 mensagem = f'O card "{instance.nome}" foi atualizado.'
             
@@ -666,14 +813,16 @@ def card_created_or_updated(sender, instance, created, **kwargs):
                     }
                 )
             
-            # Se for uma demanda (card no projeto "Sugestões"), notificar todos os supervisores
+            # Demanda (card no projeto "Sugestões"): quem avalia é quem gerencia
+            # projetos, mesmo público avisado na criação — e com o mesmo recorte
+            # de setor da criação, pelo mesmo motivo.
             if instance.projeto.nome == 'Sugestões':
-                from django.contrib.auth import get_user_model
-                supervisores = User.objects.filter(role__in=['supervisor', 'admin'], is_active=True)
+                avaliadores = usuarios_com_permissao(
+                    'manage_projects', alcancando=instance)  # fail-open enquanto flag OFF
                 criador_nome = format_user_name(instance.criado_por) if instance.criado_por else 'Usuário desconhecido'
-                for supervisor in supervisores:
+                for avaliador in avaliadores:
                     send_notification(
-                        user_id=supervisor.id,
+                        user_id=avaliador.id,
                         tipo=NotificationType.CARD_UPDATED,
                         titulo='Demanda Atualizada',
                         mensagem=f'A demanda "{instance.nome}" criada por {criador_nome} foi atualizada.',
@@ -687,6 +836,12 @@ def card_created_or_updated(sender, instance, created, **kwargs):
 def card_deleted(sender, instance, **kwargs):
     """Notificar quando um card é deletado"""
     user_ids = []
+    # Junção de duplicado (juntar_duplicados): o card continua existindo com o mesmo nome;
+    # dizer ao dev que ele foi "deletado" seria mentira. O quadro ainda precisa recarregar.
+    if getattr(instance, '_juncao_de_duplicado', False):
+        from .realtime import broadcast_kanban_changed
+        broadcast_kanban_changed(instance)
+        return
     
     if instance.responsavel:
         user_ids.append(instance.responsavel.id)
@@ -704,13 +859,39 @@ def card_deleted(sender, instance, **kwargs):
             metadata={'card_nome': instance.nome, 'project_nome': instance.projeto.nome}
         )
 
+    from .realtime import broadcast_kanban_changed
+    broadcast_kanban_changed(instance)
+
 
 @receiver(post_save, sender=Sprint)
 def sprint_created(sender, instance, created, **kwargs):
-    """Notificar quando uma sprint é criada"""
+    """Notificar quando uma sprint é criada.
+
+    A sprint é a autoridade do setor (ver o comentário em models.py:30), então
+    o aviso de criação para a plataforma inteira era o vazamento mais direto
+    que existia: o tipo `sprint_created` é opt-in livre em
+    `PATCH /api/notifications/preferences/`, e quem o ligasse passava a receber
+    nome e id de toda sprint de todo setor — um enumerador de ids de sprint que
+    `scope_sprints` esconde em `/api/sprints/`.
+
+    O supervisor entra sempre: ele acabou de criar a sprint e pode tê-la criado
+    para outro setor (o campo `setor` é gravável por quem tem
+    `manage_setor_sharing`), e um descompasso de cadastro não pode calar o aviso
+    justamente para o autor.
+
+    Limite conhecido: `setores_compartilhados` informado JÁ no POST de criação
+    não é visto aqui — o DRF grava o M2M depois do `save()`, ou seja, depois
+    deste `post_save`. Nesse caso o setor convidado não recebe o aviso de
+    criação (recebe todo o resto). Corrigir exigiria adiar o envio para fora do
+    signal, o que mudaria o comportamento atual — fora do escopo desta fase.
+    """
     if created:
         try:
-            users = User.objects.filter(is_active=True)
+            users = usuarios_que_alcancam(
+                User.objects.filter(is_active=True),
+                instance,
+                sempre_ids=(instance.supervisor_id,),
+            )  # fail-open enquanto flag OFF
             user_ids = [user.id for user in users]
             if user_ids:
                 send_notification_to_multiple_users(
@@ -763,193 +944,39 @@ def user_role_changed(sender, instance, created, **kwargs):
 # As notificações de atualização de card já mostram os dados alterados
 
 
-@receiver(pre_save, sender=CardTodo)
-def card_todo_pre_save(sender, instance, **kwargs):
-    """Salvar dados anteriores antes de salvar para detectar mudanças"""
-    if instance.pk:
-        try:
-            old_instance = CardTodo.objects.get(pk=instance.pk)
-            instance._previous_status = old_instance.status
-            instance._previous_comment = old_instance.comment
-            import logging
-            logger = logging.getLogger(__name__)
-            logger.info(f'[CardTodo Pre-Save] TODO {instance.pk} - Status anterior: {old_instance.status}, Novo status: {instance.status}')
-        except CardTodo.DoesNotExist:
-            instance._previous_status = None
-            instance._previous_comment = None
-    else:
-        instance._previous_status = None
-        instance._previous_comment = None
+
+# Signals de CardTodo removidos — tipo card_todo_updated foi removido da plataforma.
+# Notificações sobre subtarefas (TODOs) eram muito ruidosas (Supervisores+Gerentes+Admins+Responsável).
 
 
-@receiver(post_delete, sender=CardTodo)
-def card_todo_deleted(sender, instance, **kwargs):
-    """Notificar quando um TODO é deletado"""
-    import logging
-    logger = logging.getLogger(__name__)
-    
-    # Salvar informações do TODO antes de ser deletado
-    todo_label = instance.label
-    todo_id = instance.id
-    
-    # Tentar obter o card_id antes que o objeto seja completamente removido
-    # O Django mantém o card_id disponível mesmo após a deleção
-    try:
-        card_id = instance.card_id
-    except AttributeError:
-        # Se não tiver card_id diretamente, tentar acessar via relacionamento
-        try:
-            card_id = instance.card.id
-        except:
-            logger.warning(f'[CardTodo Signal] Não foi possível obter card_id do TODO deletado {instance.id}')
-            return
-    
-    # Buscar o card com relacionamentos
-    try:
-        card = Card.objects.select_related('projeto', 'responsavel', 'projeto__gerente_atribuido').get(id=card_id)
-    except Card.DoesNotExist:
-        logger.warning(f'[CardTodo Signal] Card {card_id} não encontrado para TODO deletado {instance.id}')
-        return
-    except Exception as e:
-        logger.error(f'[CardTodo Signal] Erro ao buscar card para TODO deletado {instance.id}: {e}')
-        return
-    
-    # Buscar supervisores e gerentes
-    supervisors_and_managers = User.objects.filter(
-        role__in=['supervisor', 'gerente', 'admin'],
-        is_active=True
-    )
-    
-    user_ids = [user.id for user in supervisors_and_managers]
-    
-    # Também notificar o responsável do card e o gerente do projeto
-    if card.responsavel:
-        if card.responsavel.id not in user_ids:
-            user_ids.append(card.responsavel.id)
-    
-    if card.projeto and card.projeto.gerente_atribuido:
-        if card.projeto.gerente_atribuido.id not in user_ids:
-            user_ids.append(card.projeto.gerente_atribuido.id)
-    
-    if user_ids:
-        logger.info(f'[CardTodo Signal] TODO {todo_id} deletado. Notificando {len(user_ids)} usuários. Card ID: {card.id}')
-        
-        send_notification_to_multiple_users(
-            user_ids=user_ids,
-            tipo=NotificationType.CARD_TODO_UPDATED,
-            titulo='TODO Removido',
-            mensagem=f'O TODO "{todo_label}" foi removido do card "{card.nome}".',
-            card_id=int(card.id) if hasattr(card.id, '__int__') else card.id,
-            project_id=int(card.projeto.id) if card.projeto and hasattr(card.projeto.id, '__int__') else (card.projeto.id if card.projeto else None),
-            metadata={
-                'card_nome': card.nome,
-                'todo_label': todo_label,
-                'todo_id': todo_id,
-                'is_deleted': True
-            }
-        )
+@receiver(post_save, sender=Card)
+def remove_pins_when_card_finalized(sender, instance, created, **kwargs):
+    """Remove fixações (CardPin) quando o card é finalizado ou inviabilizado.
 
-
-@receiver(post_save, sender=CardTodo)
-def card_todo_updated(sender, instance, created, **kwargs):
-    """Notificar quando um TODO é criado ou atualizado"""
-    import logging
-    logger = logging.getLogger(__name__)
-    
-    # Recarregar o card com relacionamentos para evitar problemas
-    try:
-        card = Card.objects.select_related('projeto', 'responsavel', 'projeto__gerente_atribuido').get(id=instance.card.id)
-    except Card.DoesNotExist:
-        return
-    
-    # Buscar supervisores e gerentes
-    supervisors_and_managers = User.objects.filter(
-        role__in=['supervisor', 'gerente', 'admin'],
-        is_active=True
-    )
-    
-    user_ids = [user.id for user in supervisors_and_managers]
-    
-    # Também notificar o responsável do card e o gerente do projeto
-    if card.responsavel:
-        if card.responsavel.id not in user_ids:
-            user_ids.append(card.responsavel.id)
-    
-    if card.projeto and card.projeto.gerente_atribuido:
-        if card.projeto.gerente_atribuido.id not in user_ids:
-            user_ids.append(card.projeto.gerente_atribuido.id)
-    
-    if not user_ids:
-        return
-    
+    A página "Meus Afazeres → Cards Fixados" só lista cards em andamento da
+    sprint atual. Ao concluir/inviabilizar o card, a fixação perde o sentido.
+    """
     if created:
-        # TODO foi criado - notificar
-        logger.info(f'[CardTodo Signal] TODO {instance.id} criado. Notificando {len(user_ids)} usuários. Card ID: {card.id}')
-        
-        send_notification_to_multiple_users(
-            user_ids=user_ids,
-            tipo=NotificationType.CARD_TODO_UPDATED,
-            titulo='Novo TODO Adicionado',
-            mensagem=f'Um novo TODO "{instance.label}" foi adicionado ao card "{card.nome}".',
-            card_id=int(card.id) if hasattr(card.id, '__int__') else card.id,
-            project_id=int(card.projeto.id) if card.projeto and hasattr(card.projeto.id, '__int__') else (card.projeto.id if card.projeto else None),
-            metadata={
-                'card_nome': card.nome,
-                'todo_label': instance.label,
-                'todo_id': instance.id,
-                'is_new': True
-            }
-        )
-    else:
-        # Verificar se o status ou comentário mudou
-        old_status = getattr(instance, '_previous_status', None)
-        old_comment = getattr(instance, '_previous_comment', None)
-        logger.info(f'[CardTodo Post-Save] TODO {instance.id} - Created: {created}, Old status: {old_status}, New status: {instance.status}')
-        
-        status_changed = old_status and old_status != instance.status
-        # Verificar mudança no comentário (tratando None e string vazia como equivalentes)
-        old_comment_str = str(old_comment) if old_comment else ''
-        new_comment_str = str(instance.comment) if instance.comment else ''
-        comment_changed = old_comment_str.strip() != new_comment_str.strip()
-        
-        logger.info(f'[CardTodo Signal] TODO {instance.id} - Status mudou: {status_changed}, Comentário mudou: {comment_changed}')
-        logger.info(f'[CardTodo Signal] Comentário antigo: "{old_comment_str}", Comentário novo: "{new_comment_str}"')
-        
-        if status_changed or comment_changed:
-            # Construir mensagem baseada no que mudou
-            status_labels = {
-                'pending': 'Pendente',
-                'completed': 'Concluído',
-                'blocked': 'Bloqueado',
-                'warning': 'Aviso',
-            }
-            
-            if status_changed and comment_changed:
-                old_label = status_labels.get(old_status, old_status)
-                new_label = status_labels.get(instance.status, instance.status)
-                mensagem = f'O TODO "{instance.label}" do card "{card.nome}" foi alterado de "{old_label}" para "{new_label}" e o comentário foi atualizado.'
-            elif status_changed:
-                old_label = status_labels.get(old_status, old_status)
-                new_label = status_labels.get(instance.status, instance.status)
-                mensagem = f'O TODO "{instance.label}" do card "{card.nome}" foi alterado de "{old_label}" para "{new_label}".'
-            else:  # comment_changed
-                mensagem = f'O comentário do TODO "{instance.label}" do card "{card.nome}" foi atualizado.'
-            
-            logger.info(f'[CardTodo Signal] TODO {instance.id} atualizado. Status mudou: {status_changed}, Comentário mudou: {comment_changed}. Notificando {len(user_ids)} usuários. Card ID: {card.id}')
-            
-            send_notification_to_multiple_users(
-                user_ids=user_ids,
-                tipo=NotificationType.CARD_TODO_UPDATED,
-                titulo='TODO Atualizado',
-                mensagem=mensagem,
-                card_id=int(card.id) if hasattr(card.id, '__int__') else card.id,
-                project_id=int(card.projeto.id) if card.projeto and hasattr(card.projeto.id, '__int__') else (card.projeto.id if card.projeto else None),
-                metadata={
-                    'card_nome': card.nome,
-                    'todo_label': instance.label,
-                    'old_status': old_status if status_changed else None,
-                    'new_status': instance.status if status_changed else None,
-                    'comment_changed': comment_changed,
-                    'todo_id': instance.id
-                }
-            )
+        return
+    previous_status = getattr(instance, '_previous_status', None)
+    terminal_statuses = (CardStatus.FINALIZADO, CardStatus.INVIABILIZADO)
+    if instance.status in terminal_statuses and previous_status not in terminal_statuses:
+        CardPin.objects.filter(card=instance).delete()
+
+
+@receiver(post_save, sender=ScoreCriterion)
+@receiver(post_delete, sender=ScoreCriterion)
+def recompute_card_scores_on_criterion_change(sender, instance, **kwargs):
+    """Recalcula o score_final de todos os CardScores quando um critério é
+    criado, editado (peso/sinal/ativo) ou removido — mantendo o valor consistente
+    com a fórmula atual.
+
+    Necessário porque `score_final` é denormalizado: sem isto, mudar um peso ou
+    remover um critério (que apaga os valores por cascade) deixaria os scores
+    defasados.
+    """
+    for cs in CardScore.objects.all():
+        antigo = cs.score_final
+        novo = cs.calcular_score()
+        if antigo != novo:
+            cs.save(update_fields=['score_final'])
