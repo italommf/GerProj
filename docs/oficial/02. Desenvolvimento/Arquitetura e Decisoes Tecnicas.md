@@ -238,6 +238,8 @@ Coberto por `apps/projects/tests_criar_card_rapido.py` (quatro testes, quebrados
 
 O aceite não tem rota própria: o `POST` de card aceita `demanda_processos`, cria o card numa transação e grava o aceite no Portal; se o Portal recusar ou não responder, a transação é desfeita. O aviso de demanda nova vem de uma tarefa do Celery Beat (a cada 1 minuto), que avisa uma vez por código.
 
+`Card.demanda_processos` guarda a demanda de origem. Quando o status ou a data final prevista mudam, `formularios/signals.py` envia os dois ao Portal depois do commit; a falha não impede salvar o card. A mesma tarefa do Beat reenvia os cards vinculados abertos (e os alterados no último dia), o que cobre o Portal fora do ar e atualizações em lote, que não disparam sinais.
+
 ## 6. Autenticação e autorização
 
 - **Token com expiração** no REST.

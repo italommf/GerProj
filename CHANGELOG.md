@@ -100,6 +100,15 @@ antes de reverter, e reverta a migração antes do código.
 
 ---
 
+## 5.5.0
+
+Data: 29/12/2026 · migração de banco: **sim** (`projects.0086`)
+
+**O que mudou para quem usa**
+
+- O card aberto a partir de uma demanda de processos passa a informar o Portal: o status e a data final prevista aparecem no card de origem, e acompanham cada mudança.
+- Cards aceitos antes desta versão não têm o vínculo e não são informados.
+
 ## 5.4.0
 
 Data: 28/12/2026 · migração de banco: **não**

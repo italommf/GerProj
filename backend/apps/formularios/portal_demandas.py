@@ -69,7 +69,7 @@ def _chamar(metodo: str, caminho: str = '', **extra):
     return resposta.json() if resposta.content else None
 
 
-def _identificador(demanda_id) -> str:
+def identificador(demanda_id) -> str:
     """Só UUID entra no caminho da chamada ao Portal."""
     try:
         return str(uuid.UUID(str(demanda_id)))
@@ -85,11 +85,42 @@ def responder(demanda_id, user, situacao: str, justificativa: str = '') -> None:
     """Grava o aceite ou a recusa no Portal. Só a primeira resposta vale lá."""
     if not user.has_perm(PERMISSAO):
         raise PermissionDenied('Você não tem permissão para avaliar demandas de processos.')
-    _chamar('POST', f'{_identificador(demanda_id)}/resposta/', json={
+    _chamar('POST', f'{identificador(demanda_id)}/resposta/', json={
         'situacao': situacao,
         'justificativa': justificativa,
         'avaliado_por_nome': user.get_full_name() or user.username,
     })
+
+
+def enviar_andamento(card) -> None:
+    """Status e data final prevista do card, para o card de origem no Portal."""
+    prazo = card.data_fim_prevista
+    _chamar('POST', f'{identificador(card.demanda_processos)}/andamento/', json={
+        'status': card.get_status_display(),
+        'prazo': prazo.isoformat() if prazo else None,
+    })
+
+
+def reenviar_andamentos() -> int:
+    """Rede de segurança do envio na hora: o que falhou (Portal fora do ar) chega na rodada seguinte."""
+    from datetime import timedelta
+
+    from django.db.models import Q
+    from django.utils import timezone
+
+    from apps.projects.models import Card, CardStatus
+
+    recentes = Q(updated_at__gte=timezone.now() - timedelta(days=1))
+    cards = Card.objects.filter(demanda_processos__isnull=False).filter(
+        ~Q(status=CardStatus.FINALIZADO) | recentes)
+    enviados = 0
+    for card in cards:
+        try:
+            enviar_andamento(card)
+            enviados += 1
+        except APIException as erro:
+            logger.warning('Andamento de %s não enviado: %s', card.pk, erro.detail)
+    return enviados
 
 
 def avisar_demandas_novas() -> int:
@@ -128,7 +159,7 @@ class DemandasDeProcessoView(_DaAba):
 
 class DemandaDeProcessoView(_DaAba):
     def get(self, request, demanda_id):
-        return Response(_chamar('GET', f'{_identificador(demanda_id)}/'))
+        return Response(_chamar('GET', f'{identificador(demanda_id)}/'))
 
 
 class RecusaSerializer(serializers.Serializer):

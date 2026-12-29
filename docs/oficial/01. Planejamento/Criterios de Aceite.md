@@ -77,6 +77,7 @@
 - [ ] Quem gerencia projetos é avisado uma vez por demanda nova. *(Coberto: `tests_portal_demandas`.)*
 - [ ] Aceitar abre o card preenchido e grava o aceite no Portal; se o Portal não gravar, o card não é criado. *(Servidor coberto em `tests_portal_demandas`; o preenchimento é manual.)*
 - [ ] Recusar exige justificativa, que o Portal recebe. *(Coberto: `tests_portal_demandas`.)*
+- [ ] Status e data final prevista do card aceito chegam ao Portal a cada mudança, e o Portal fora do ar não impede salvar. *(Coberto: `tests_portal_demandas`.)*
 - [ ] Quem não gerencia projetos não chega às demandas. *(Coberto: `tests_portal_demandas`.)*
 
 ### Donos do projeto *(dez/2026, ainda não lançado)*

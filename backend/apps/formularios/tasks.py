@@ -29,7 +29,10 @@ def atualizar_catalogo_portal():
 
 @shared_task(name='formularios.avisar_demandas_de_processos')
 def avisar_demandas_de_processos():
-    """Sino de quem avalia quando chega demanda nova no Portal. Fora do ar, fica para a próxima."""
+    """Sino de quem avalia quando chega demanda nova no Portal. Fora do ar, fica para a próxima.
+
+    Na mesma rodada reenvia status e prazo dos cards que vieram de demandas."""
+    portal_demandas.reenviar_andamentos()
     try:
         return portal_demandas.avisar_demandas_novas()
     except portal_demandas.APIException as exc:

@@ -1821,7 +1821,9 @@ class CardViewSet(CompartilhamentoSetorMixin, viewsets.ModelViewSet):
             from apps.formularios import portal_demandas
 
             with transaction.atomic():
-                card = serializer.save(criado_por=self.request.user)
+                card = serializer.save(
+                    criado_por=self.request.user,
+                    demanda_processos=portal_demandas.identificador(demanda_id))
                 portal_demandas.responder(demanda_id, self.request.user, 'aceita')
         else:
             card = serializer.save(criado_por=self.request.user)

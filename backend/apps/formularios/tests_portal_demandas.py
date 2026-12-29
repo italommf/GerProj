@@ -1,5 +1,6 @@
 """Demandas de Processos: lidas e respondidas no Portal, como o Suporte."""
 import uuid
+from datetime import date
 from unittest import mock
 
 import requests
@@ -89,3 +90,38 @@ class PortalDemandasTests(TestCase):
         self.assertGreater(avisos, 0)
         self.assertEqual(portal_demandas.avisar_demandas_novas(), 0)
         self.assertEqual(Notification.objects.count(), avisos)
+
+    def _card_aceito(self):
+        self.portal.return_value = resposta(204)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self._aceitar().status_code, 201)
+        return Card.objects.get(demanda_processos=ID)
+
+    def _andamentos(self):
+        return [c.kwargs['json'] for c in self.portal.call_args_list if c.args[1].endswith('/andamento/')]
+
+    def test_mudar_status_ou_prazo_avisa_o_portal(self):
+        card = self._card_aceito()
+        self.assertEqual(self._andamentos()[-1]['status'], 'A Desenvolver')
+        self.portal.reset_mock()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            card.nome = 'Outro nome'
+            card.save()
+        self.assertEqual(self._andamentos(), [])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            card.status = 'em_desenvolvimento'
+            card.data_fim_prevista = date(2027, 1, 15)
+            card.save()
+        self.assertEqual(self._andamentos()[-1]['prazo'], '2027-01-15')
+
+    def test_portal_fora_do_ar_nao_impede_salvar_o_card(self):
+        card = self._card_aceito()
+        self.portal.side_effect = requests.ConnectionError()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            card.status = 'em_desenvolvimento'
+            card.save()
+
+        self.assertEqual(Card.objects.get(pk=card.pk).status, 'em_desenvolvimento')
